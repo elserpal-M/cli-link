@@ -1,0 +1,9 @@
+# Opening the local panel
+
+`Start.cmd` uses the active bundled runtime. The stable bootstrap shows progress while the versioned host verifies its complete release. Concurrent opens are serialized by `state/open.lock`; a second open waits for the first host's verified health instead of starting another host or immediately reporting `host_not_ready`.
+
+Ordinary opens reuse an instance only after its installation, instance and release identities match `/api/portable/health`. Configuration overrides and Stop still go through the versioned launcher. The bootstrap opens the actual listening port in the system's default browser, and prints the URL if browser startup fails; an interactive console then waits for Enter so the address stays visible, while `Start.cmd` keeps the window open after any failed exit. `--no-open` keeps this noninteractive. A port conflict can use the host's existing automatic fallback unless the caller explicitly chooses `--strict-port`.
+
+The bootstrap does not kill existing processes, weaken release verification, change model settings or modify CLI tasks. Cold startup still needs time to verify the package; this change fixes waiting and repeat opens, not the unexplained exit of an earlier host.
+
+Validation: 9 launcher/process tests and the full syntax check pass. A local Windows test with an isolated installation and separate data directory opened twice concurrently, observed one ready host, displayed progress to both openers, and stopped that test host cleanly. An initial junction-based fixture did not enter Node's direct-execution guard; validation was repeated using a real release copy. The live installation was kept running. The desktop entry and stable bootstrap were backed up and updated locally; the immutable 0.3.7 release and configuration were unchanged.

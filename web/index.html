@@ -1,0 +1,708 @@
+<!doctype html>
+<html lang="en" data-layout="topbar">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CLI Link</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/png" href="/icon.png?v=1e9e9bc96147" />
+    <link rel="icon" type="image/svg+xml" href="/icon-small.svg?v=164d96c51f76" media="(prefers-color-scheme: light)" />
+    <link rel="icon" type="image/svg+xml" href="/icon-dark.svg?v=1dcfc9595b14" media="(prefers-color-scheme: dark)" />
+    <script src="/appearance.js"></script>
+    <link rel="modulepreload" href="/cli-controls.js" />
+    <link rel="modulepreload" href="/terminal-status.js" />
+    <link rel="modulepreload" href="/client.js" />
+    <link rel="preload" href="/lunar-ui.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/lunar-serif.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/dashboard.css" />
+    <link rel="stylesheet" href="/recovery-guard.css" />
+    <link rel="stylesheet" href="/layout.css" />
+    <link rel="stylesheet" href="/lunar-fonts.css" />
+    <link rel="stylesheet" href="/lunar.css" />
+    <script src="/icons.js" defer></script>
+    <script id="app-entry" src="/app.js" type="module"></script>
+  </head>
+  <body class="dashboard-page">
+    <div class="ambient-celestial" aria-hidden="true">
+      <div class="lunar-stage">
+        <div class="lunar-moon"></div>
+      <svg
+        id="lunar-map"
+        class="lunar-orbits"
+        viewBox="0 0 900 900"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <!-- Inner precision degree ring around the Moon -->
+        <circle cx="450" cy="450" r="236" stroke="var(--orbit-stroke-faint)" stroke-width="0.75" />
+        <circle cx="450" cy="450" r="236" stroke="var(--orbit-stroke)" stroke-width="0.85" stroke-dasharray="1.5 9" />
+
+        <!-- Cardinal degree ticks -->
+        <g stroke="var(--orbit-stroke)" stroke-width="0.85">
+          <line x1="450" y1="202" x2="450" y2="218" />
+          <line x1="450" y1="682" x2="450" y2="698" />
+          <line x1="202" y1="450" x2="218" y2="450" />
+          <line x1="682" y1="450" x2="698" y2="450" />
+        </g>
+
+        <!-- Primary Tilted Solid Orbital Ellipse -->
+        <defs>
+          <filter id="client-glass" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+            <feImage preserveAspectRatio="none" result="edge" />
+            <feDisplacementMap in="SourceGraphic" in2="edge" scale="9" xChannelSelector="R" yChannelSelector="G" />
+          </filter>
+          <ellipse id="lunar-orbit-track" cx="450" cy="450" rx="365" ry="178" transform="rotate(-22 450 450)" pathLength="1" />
+        </defs>
+        <use href="#lunar-orbit-track" stroke="var(--orbit-primary)" stroke-width="1.25" />
+
+        <!-- Counter-Tilted Dashed Orbital Ellipse -->
+        <ellipse
+          cx="450"
+          cy="450"
+          rx="392"
+          ry="226"
+          transform="rotate(24 450 450)"
+          stroke="var(--orbit-stroke)"
+          stroke-width="0.75"
+          stroke-dasharray="3 6"
+        />
+
+        <!-- Slowly Rotating Outer Celestial Reference Ring -->
+        <g class="lunar-outer-orbit">
+          <circle
+            cx="450"
+            cy="450"
+            r="418"
+            stroke="var(--orbit-stroke-faint)"
+            stroke-width="0.75"
+            stroke-dasharray="2 7"
+          />
+          <circle cx="450" cy="32" r="4.5" fill="var(--orbit-node-fill)" stroke="var(--orbit-stroke)" stroke-width="1" />
+          <circle cx="868" cy="450" r="3" fill="var(--orbit-stroke)" />
+          <circle cx="154" cy="746" r="3.5" fill="var(--orbit-node-fill)" stroke="var(--orbit-stroke)" stroke-width="0.9" />
+        </g>
+
+        <!-- Fine Equatorial & Meridian Hairlines -->
+        <line x1="90" y1="450" x2="810" y2="450" stroke="var(--orbit-stroke-faint)" stroke-width="0.65" />
+        <line x1="450" y1="90" x2="450" y2="810" stroke="var(--orbit-stroke-faint)" stroke-width="0.65" />
+
+        <!-- Agent Orbital Node Rings -->
+        <g>
+          <!-- Left-upper node -->
+          <circle cx="146" cy="348" r="5" fill="var(--orbit-node-fill)" stroke="var(--orbit-stroke)" stroke-width="1" />
+          <circle cx="146" cy="348" r="1.6" fill="var(--orbit-stroke)" />
+          <!-- Right-upper node -->
+          <circle cx="718" cy="302" r="3.8" fill="var(--orbit-stroke)" />
+          <circle cx="718" cy="302" r="11" stroke="var(--orbit-stroke-faint)" stroke-width="0.75" />
+          <!-- Bottom-right node -->
+          <circle cx="628" cy="662" r="4.2" fill="var(--orbit-node-fill)" stroke="var(--orbit-stroke)" stroke-width="0.95" />
+          <!-- Bottom-left node -->
+          <circle cx="240" cy="612" r="2.8" fill="var(--orbit-stroke)" />
+        </g>
+
+        <!-- Crisp Crosshair Star Markers (+) -->
+        <g stroke="var(--orbit-stroke)" stroke-width="0.85">
+          <line x1="168" y1="186" x2="180" y2="186" />
+          <line x1="174" y1="180" x2="174" y2="192" />
+
+          <line x1="744" y1="172" x2="754" y2="172" />
+          <line x1="749" y1="167" x2="749" y2="177" />
+
+          <line x1="772" y1="590" x2="782" y2="590" />
+          <line x1="777" y1="585" x2="777" y2="595" />
+
+          <line x1="138" y1="678" x2="146" y2="678" />
+          <line x1="142" y1="674" x2="142" y2="682" />
+        </g>
+
+        <!-- Fine Editorial Coordinate Labels -->
+        <text
+          x="462"
+          y="188"
+          fill="var(--orbit-stroke)"
+          font-family="JetBrains Mono, monospace"
+          font-size="9.5"
+          letter-spacing="0.16em"
+        >
+          00° · LUNAR ORBIT
+        </text>
+        <text
+          x="656"
+          y="442"
+          fill="var(--orbit-stroke)"
+          font-family="JetBrains Mono, monospace"
+          font-size="9"
+          letter-spacing="0.14em"
+        >
+          SYNC · 90°
+        </text>
+      </svg>
+      </div>
+    </div>
+    <div id="launch-scene" class="launch-scene" role="progressbar" aria-labelledby="launch-name launch-label" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div class="lunar-stage launch-sky" aria-hidden="true">
+        <div class="lunar-moon"></div>
+        <svg class="lunar-orbits" viewBox="0 0 900 900"><use href="#lunar-map" /></svg>
+      </div>
+      <svg class="lunar-stage lunar-orbit-light" viewBox="0 0 900 900" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true">
+        <g stroke-width="1.6">
+          <use href="#lunar-orbit-track" stroke-dasharray=".072 .928" opacity=".09" />
+          <use href="#lunar-orbit-track" stroke-dasharray=".043 .957" opacity=".19" />
+          <use href="#lunar-orbit-track" stroke-dasharray=".022 .978" opacity=".34" />
+          <use href="#lunar-orbit-track" stroke-dasharray=".008 .992" opacity=".56" />
+        </g>
+        <g stroke-dasharray="0 1">
+          <use href="#lunar-orbit-track" stroke-width="21" opacity=".045" />
+          <use href="#lunar-orbit-track" stroke-width="14" opacity=".11" />
+          <use href="#lunar-orbit-track" stroke-width="9" opacity=".24" />
+          <use class="lunar-orbit-head" href="#lunar-orbit-track" stroke="white" stroke-width="5.5" />
+        </g>
+        <mask id="launch-pen" maskContentUnits="objectBoundingBox">
+          <rect class="launch-paper" width="1" height="1" fill="white" />
+          <g class="launch-ink" transform="scale(.002626 .009091) translate(0 6)" fill="none" stroke="white" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+            <path pathLength="1" d="M62 35 Q59 17 40 17 C-1 17 -2 80 40 80 Q58 80 62 63" />
+            <path pathLength="1" d="M75 18 H98 H86 V78 H75 H115 Q122 78 122 64" />
+            <path pathLength="1" d="M132 18 H156 H144 V79 H132 H156" />
+            <path pathLength="1" d="M193 18 H216 H204 V78 H193 H233 Q240 78 240 64" />
+            <path pathLength="1" d="M249 46 L260 43 V79 H251 H268" />
+            <path pathLength="1" d="M259 25 v-1" />
+            <path pathLength="1" d="M277 46 L288 43 V79 H280 H297" />
+            <path pathLength="1" d="M289 51 Q316 29 316 57 V79 H306 H324" />
+            <path pathLength="1" d="M331 14 L341 10 V79 H332 H351" />
+            <path pathLength="1" d="M356 42 H372 L342 63 L352 54 L372 79 H362 H379" />
+          </g>
+        </mask>
+      </svg>
+      <span id="launch-name" class="launch-brand">CLI Link</span>
+      <span id="launch-label" class="launch-label" data-i18n="Connecting windows">正在连接窗口</span>
+    </div>
+    <aside class="app-sidebar">
+      <a class="brand" href="/" aria-label="CLI Link"><img class="brand-icon brand-icon-light" src="/icon-small.svg" alt="" width="28" height="28" /><img class="brand-icon brand-icon-dark" src="/icon-dark.svg" alt="" width="28" height="28" /><h1>CLI Link</h1></a>
+      <nav id="client-switch" class="client-switch" aria-label="Client" data-i18n-aria-label="Client">
+        <span class="client-lens" aria-hidden="true"></span>
+        <button type="button" data-client="claude" aria-pressed="false"><i data-lucide="asterisk"></i><span>CC</span></button>
+        <button type="button" data-client="desktop" aria-pressed="false"><i data-lucide="panels-top-left"></i><span><span class="client-family">Codex </span>Desktop</span></button>
+        <button type="button" data-client="codex" aria-pressed="true"><i data-lucide="square-terminal"></i><span>Codex CLI</span></button>
+        <button type="button" data-client="antigravity-app" aria-pressed="false"><i data-lucide="app-window"></i><span>agy App</span></button>
+        <button type="button" data-client="antigravity" aria-pressed="false"><i data-lucide="sparkles"></i><span>agy CLI</span></button>
+        <button type="button" data-client="gemini-web" aria-pressed="false" aria-label="Gemini Web" data-i18n-aria-label="Gemini Web"><i data-lucide="globe"></i><span data-i18n="Gemini Web">Gemini Web</span></button>
+      </nav>
+      <div class="sidebar-actions">
+        <button id="open-task-records" class="text-action" type="button" aria-label="Task records" title="Task records" data-i18n-aria-label="Task records" data-i18n-title="Task records"><i data-lucide="list-checks"></i><span data-i18n="Task records">Task records</span></button>
+        <button id="show-workspace-settings" class="text-action" type="button" aria-label="External windows & channels" title="External windows & channels" data-i18n-aria-label="External windows & channels" data-i18n-title="External windows & channels"><i data-lucide="settings"></i><span data-i18n="External windows & channels">External windows & channels</span></button>
+      </div>
+    </aside>
+    <header class="app-topbar">
+      <div class="view-heading"><h2 id="view-title" data-i18n="Windows">Windows</h2><span id="view-client" class="view-client"></span></div>
+      <form id="global-search-form" class="global-search" role="search">
+        <label for="global-search"><i data-lucide="search"></i><span class="visually-hidden" data-i18n="Search work">Search work</span></label>
+        <input id="global-search" type="search" maxlength="200" autocomplete="off" placeholder="Search work" aria-label="Search work" />
+        <kbd class="search-shortcut" aria-hidden="true">Ctrl K</kbd>
+        <button class="icon-button" type="submit" aria-label="Search" title="Search" data-i18n-aria-label="Search" data-i18n-title="Search"><i data-lucide="arrow-right"></i></button>
+      </form>
+      <div class="view-utilities">
+        <span class="refresh-control"><button id="refresh" class="icon-button" type="button" title="Refresh" aria-label="Refresh" data-i18n-title="Refresh" data-i18n-aria-label="Refresh" aria-describedby="refresh-status"><i data-lucide="refresh-cw"></i></button><span id="refresh-status" class="refresh-feedback" role="status" hidden></span></span>
+        <button id="open-recovery-guard" class="text-action" type="button" aria-label="Recovery guard" title="Recovery guard" data-i18n-aria-label="Recovery guard" data-i18n-title="Recovery guard"><i data-lucide="shield-check"></i><span data-i18n="Recovery guard">Recovery guard</span></button>
+      </div>
+      <!-- Language, live refresh, updates and diagnostics are occasional settings. -->
+      <details id="topbar-options" class="topbar-options">
+        <summary aria-label="More" data-i18n-aria-label="More"><i data-lucide="ellipsis"></i></summary>
+        <div class="sync-controls">
+          <label class="language-control">
+            <i data-lucide="languages"></i>
+            <span data-i18n="Language">Language</span>
+            <select
+              id="language"
+              aria-label="Language"
+              title="Language"
+              data-i18n-aria-label="Language"
+              data-i18n-title="Language"
+            >
+              <option value="zh">简体中文</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+          <label class="auto-refresh"><i data-lucide="refresh-cw"></i><span data-i18n="Live">Live</span><input id="auto-refresh" type="checkbox" checked /></label>
+          <label class="auto-refresh"><i data-lucide="orbit"></i><span data-i18n="Startup animation">Startup animation</span><input id="launch-animation-toggle" type="checkbox" /></label>
+          <button id="open-session-access" class="text-action" type="button"><i data-lucide="messages-square"></i><span data-i18n="Cross-session read">Cross-session read</span></button>
+          <button id="open-gemini-extension" class="text-action" type="button" hidden><i data-lucide="sparkles"></i><span data-i18n="Gemini extension">Gemini extension</span></button>
+          <button id="open-updates" class="text-action" type="button" aria-label="Updates" title="Updates" data-i18n-aria-label="Updates" data-i18n-title="Updates">
+            <i data-lucide="download"></i><span data-i18n="Updates">Updates</span><span id="updates-badge" class="updates-badge" hidden data-i18n="New version">New version</span>
+          </button>
+          <button id="open-channel-diagnostics" class="text-action" type="button" aria-label="Channel diagnostics" title="Channel diagnostics" data-i18n-aria-label="Channel diagnostics" data-i18n-title="Channel diagnostics"><i data-lucide="activity"></i><span data-i18n="Channel diagnostics">Channel diagnostics</span></button>
+          <button id="open-guard-incidents" class="text-action" type="button"><i data-lucide="shield-alert"></i><span data-i18n="Policy events">Policy events</span></button>
+        </div>
+      </details>
+      <button id="theme-toggle" class="text-action" type="button" title="Toggle color theme" data-i18n-title="Toggle color theme">
+        <span class="theme-to-dark"><i data-lucide="moon" aria-hidden="true"></i><span class="theme-label" data-i18n="Dark mode">Dark mode</span></span>
+        <span class="theme-to-light"><i data-lucide="sun" aria-hidden="true"></i><span class="theme-label" data-i18n="Light mode">Light mode</span></span>
+      </button>
+    </header>
+    <main class="dashboard-main">
+      <header class="page-header">
+        <!-- Client scope stays in the sidebar; every view keeps its own actions. -->
+        <button id="back-to-windows" class="text-action back-link" type="button" hidden><i data-lucide="arrow-left"></i><span data-i18n="Windows">Windows</span></button>
+        <div class="page-actions">
+          <button id="open-native-approvals" class="text-action" type="button" data-i18n="Pending approvals">Pending approvals</button>
+          <button id="open-cli" class="text-action" type="button"><span data-i18n="New CLI window">New CLI window</span></button>
+          <button id="dispatch-work" class="primary-button" type="button"><span data-i18n="Dispatch task">Dispatch task</span></button>
+          <details id="window-view-options" class="window-view-options">
+            <summary data-i18n-title="Display options"><i data-lucide="sliders-horizontal"></i><span data-i18n="Display options">Display options</span></summary>
+            <div class="window-view-panel">
+              <div id="window-appearance">
+                <div class="window-style-bar">
+                  <div class="window-modes" role="radiogroup" aria-label="Window layout" data-i18n-aria-label="Window layout">
+                    <label><input type="radio" name="window-mode" value="list" checked><i data-lucide="list"></i><span data-i18n="List">List</span></label>
+                    <label><input type="radio" name="window-mode" value="cards"><i data-lucide="layout-grid"></i><span data-i18n="Cards">Cards</span></label>
+                  </div>
+                  <button type="button" class="icon-button" id="reset-window-style" aria-label="Reset layout and glass" title="Reset layout and glass" data-i18n-aria-label="Reset layout and glass" data-i18n-title="Reset layout and glass"><i data-lucide="rotate-ccw"></i></button>
+                </div>
+                <div class="window-material">
+                  <label for="window-transparency" data-i18n="Transparency">Transparency</label>
+                  <input id="window-transparency" type="range" min="0" max="100">
+                  <output for="window-transparency"></output>
+                  <label for="window-blur" data-i18n="Frost">Frost</label>
+                  <input id="window-blur" type="range" min="0" max="20">
+                  <output for="window-blur"></output>
+                </div>
+              </div>
+              <label id="project-filter-field" class="window-view-field" hidden><span data-i18n="Collaboration space">Collaboration space</span><select id="project-filter" class="project-switch" aria-label="Collaboration space" data-i18n-aria-label="Collaboration space"><option value="" data-i18n="All spaces">All spaces</option></select></label>
+              <div id="window-list-options" class="window-list-options"></div>
+              <div id="task-list-options" class="window-list-options" hidden></div>
+              <label class="window-view-field"><span data-i18n="Recent work">Recent work</span><select id="work-recent-days" aria-label="Recent work" data-i18n-aria-label="Recent work">
+                <option value="7" data-i18n="7 days">7 days</option>
+                <option value="30" data-i18n="30 days" selected>30 days</option>
+                <option value="90" data-i18n="90 days">90 days</option>
+                <option value="0" data-i18n="No time limit">No time limit</option>
+              </select></label>
+            </div>
+          </details>
+        </div>
+      </header>
+      <p id="view-description" class="view-description"></p>
+      <div id="error" class="error-banner" role="alert" hidden></div>
+      <section id="native-approvals" class="dispatch-panel" aria-label="Pending approvals" data-i18n-aria-label="Pending approvals" hidden></section>
+      <div id="instruction-notice" class="notice-banner" hidden>
+        <span role="status"></span>
+        <button id="dismiss-instruction-notice" class="icon-button" title="Dismiss notification" aria-label="Dismiss notification" data-i18n-title="Dismiss notification" data-i18n-aria-label="Dismiss notification">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+      <div class="toolbar" hidden>
+        <label class="search"
+          ><i data-lucide="search"></i
+          ><input
+            id="search"
+            type="search"
+            placeholder="Search work"
+            aria-label="Search work"
+            data-i18n-placeholder="Search work"
+            data-i18n-aria-label="Search work"
+        /></label>
+        <select
+          id="status-filter"
+          aria-label="Task status"
+          data-i18n-aria-label="Task status"
+        >
+          <option value="all" data-i18n="All statuses">All statuses</option>
+          <option value="attention" data-i18n="Needs attention">Needs attention</option>
+          <option value="in_progress" data-i18n="In progress">
+            In progress
+          </option>
+          <option value="waiting" data-i18n="Waiting">Waiting</option>
+          <option value="blocked" data-i18n="Blocked">Blocked</option>
+          <option value="interrupted" data-i18n="Interrupted">Interrupted</option>
+          <option value="completed" data-i18n="Completed">Completed</option>
+          <option value="cancelled" data-i18n="Cancelled">Cancelled</option>
+        </select>
+        <select id="work-filter" aria-label="Work type" data-i18n-aria-label="Work type">
+          <option value="all" data-i18n="All work">All work</option>
+          <option value="with_review" data-i18n="With review">With review</option>
+          <option value="standalone_reviews" data-i18n="Standalone reviews">Standalone reviews</option>
+          <option value="standalone_reports" data-i18n="Standalone reports">Standalone reports</option>
+        </select>
+      </div>
+      <section id="dispatch-panel" class="dispatch-panel" hidden>
+        <div class="dispatch-heading">
+          <div>
+            <h3 data-i18n="Dispatch a task">Dispatch a task</h3>
+          </div>
+          <button id="dispatch-close" class="icon-button" type="button" title="Close" aria-label="Close" data-i18n-title="Close" data-i18n-aria-label="Close"><i data-lucide="x"></i></button>
+        </div>
+        <form id="dispatch-form" class="dispatch-form">
+          <label class="dispatch-field dispatch-field-wide">
+            <span data-i18n="Task title">Task title</span>
+            <input name="title" type="text" required maxlength="160" autocomplete="off" placeholder="A short name for this work" data-i18n-placeholder="A short name for this work" />
+          </label>
+          <label class="dispatch-field dispatch-field-wide">
+            <span data-i18n="Goal">Goal</span>
+            <textarea name="goal" rows="3" required maxlength="20000" placeholder="What should the CLI complete?" data-i18n-placeholder="What should the CLI complete?"></textarea>
+          </label>
+          <label class="dispatch-field dispatch-field-wide">
+            <span data-i18n="Project directory">Project directory</span>
+            <div class="dispatch-directory-control">
+              <input name="cwd" type="text" required maxlength="500" autocomplete="off" spellcheck="false" />
+              <button id="dispatch-directory-picker" class="text-action" type="button"><i data-lucide="folder-open"></i><span data-i18n="Choose folder">Choose folder</span></button>
+            </div>
+          </label>
+          <label class="dispatch-field">
+            <span data-i18n="Execution CLI window">Execution CLI window</span>
+            <select name="terminalId" required></select>
+          </label>
+          <label class="dispatch-field">
+            <span data-i18n="Reviewer (optional)">Reviewer (optional)</span>
+            <select name="reviewerTerminalId"><option value="" data-i18n="No reviewer">No reviewer</option></select>
+          </label>
+          <label class="dispatch-field dispatch-field-wide dispatch-review-goal" hidden>
+            <span data-i18n="Review focus (optional)">Review focus (optional)</span>
+            <input name="reviewGoal" type="text" maxlength="20000" autocomplete="off" placeholder="Check the implementation and tests" data-i18n-placeholder="Check the implementation and tests" />
+          </label>
+          <div class="dispatch-actions dispatch-field-wide">
+            <button id="dispatch-submit" class="primary-button" type="submit"><i data-lucide="send"></i><span data-i18n="Dispatch task">Dispatch task</span></button>
+            <p id="dispatch-feedback" class="form-feedback" role="status" hidden></p>
+          </div>
+        </form>
+      </section>
+      <div class="window-loading-shell" role="status"><span class="visually-hidden" data-i18n="Loading windows...">Loading windows...</span><div aria-hidden="true"></div><div aria-hidden="true"></div><div aria-hidden="true"></div></div>
+      <section id="antigravity-app-workspace" class="app-connections" aria-label="agy App" hidden></section>
+      <section id="gemini-web-workspace" class="app-connections" aria-label="Gemini Web" data-i18n-aria-label="Gemini Web" hidden></section>
+      <section id="terminal-workspace" class="terminal-workspace" aria-label="Windows" data-i18n-aria-label="Windows" data-client="codex">
+        <section id="window-onboarding" class="window-onboarding" aria-labelledby="onboarding-title" hidden>
+          <h3 id="onboarding-title" data-i18n="Start with a CLI window">Start with a CLI window</h3>
+          <ol>
+            <li data-i18n="Create a CLI window and choose its channel.">Create a CLI window and choose its channel.</li>
+            <li data-i18n="Dispatch a focused task to that window.">Dispatch a focused task to that window.</li>
+            <li data-i18n="Review its result in your controller conversation.">Review its result in your controller conversation.</li>
+          </ol>
+          <div class="onboarding-actions">
+            <button id="onboarding-create" type="button" class="primary-button" data-i18n="New CLI window">New CLI window</button>
+            <button id="onboarding-settings" type="button" class="text-action" data-i18n="External windows & channels">External windows & channels</button>
+          </div>
+        </section>
+        <div class="terminal-tools">
+          <details class="terminal-create">
+            <summary data-i18n="New CLI window">New CLI window</summary>
+            <form id="terminal-create-form" class="terminal-create-form">
+              <label class="terminal-field">
+                <span data-i18n="Client">Client</span>
+                <select name="agentType"><option value="codex">Codex CLI</option><option value="claude">Claude Code</option><option value="antigravity">agy CLI</option></select>
+              </label>
+              <label id="terminal-sandbox-field" class="terminal-field terminal-switch-danger" hidden>
+                <span id="terminal-sandbox-label" data-i18n="Sandbox">Sandbox</span>
+                <select name="sandbox" aria-labelledby="terminal-sandbox-label" required>
+                  <option value="read-only" data-i18n="Read only">Read only</option>
+                  <option value="workspace-write" data-i18n="Workspace write" selected>Workspace write</option>
+                  <option value="danger-full-access" data-i18n="Full access">Full access</option>
+                </select>
+                <span id="terminal-sandbox-warning" class="terminal-switch-note" data-i18n="Skips permission approval and can access files outside the workspace." hidden>Skips permission approval and can access files outside the workspace.</span>
+              </label>
+              <div class="terminal-field terminal-field-wide">
+                <label for="terminal-cwd" data-i18n="Project directory">Project directory</label>
+                <div class="terminal-directory-control">
+                  <input id="terminal-cwd" name="cwd" type="text" required maxlength="500" autocomplete="off" spellcheck="false" />
+                  <button id="terminal-directory-picker" class="text-action" type="button">
+                    <i data-lucide="folder-open"></i><span id="terminal-directory-picker-label" data-i18n="Choose folder">Choose folder</span>
+                  </button>
+                </div>
+                <p id="terminal-directory-feedback" class="form-feedback" role="status" hidden></p>
+              </div>
+              <div class="terminal-field terminal-field-wide">
+                <div id="terminal-create-channel-heading" class="terminal-field-heading"><label for="terminal-create-channel" data-i18n="Channel">Channel</label></div>
+                <select id="terminal-create-channel" name="channelId" required></select>
+              </div>
+              <div class="terminal-switches terminal-field-wide">
+                <label id="terminal-auto-receive-field" class="terminal-switch">
+                  <span data-i18n="Notify the AI about new tasks">Notify the AI about new tasks</span>
+                  <input id="terminal-auto-receive" name="autoReceive" type="checkbox" role="switch" /><span class="terminal-switch-track"></span>
+                  <span id="terminal-auto-receive-hint" class="terminal-switch-note" data-i18n="Feature support has not been confirmed. Refresh channels to check." hidden>Feature support has not been confirmed. Refresh channels to check.</span>
+                </label>
+                <label id="terminal-recover-field" class="terminal-switch" title="Recoverable errors retry using this window's recovery settings. Sign-in, exhausted quota and manual stops need your attention." data-i18n-title="Recoverable errors retry using this window's recovery settings. Sign-in, exhausted quota and manual stops need your attention.">
+                  <span data-i18n="Recovery guard">Recovery guard</span>
+                  <input id="terminal-recover" name="recover" type="checkbox" role="switch" checked /><span class="terminal-switch-track"></span>
+                  <span id="terminal-recover-hint" class="terminal-switch-note" data-i18n="Feature support has not been confirmed. Refresh channels to check." hidden>Feature support has not been confirmed. Refresh channels to check.</span>
+                </label>
+                <label id="terminal-native-contact-field" class="terminal-switch" title="Shares only this window's native sessions folder, so Claude windows on this computer can find each other. CLI Link does not confirm native message delivery." data-i18n-title="Shares only this window's native sessions folder, so Claude windows on this computer can find each other. CLI Link does not confirm native message delivery.">
+                  <span data-i18n="Native contact with other Claude windows">Native contact with other Claude windows</span>
+                  <input name="nativeContact" type="checkbox" role="switch" /><span class="terminal-switch-track"></span>
+                </label>
+                <label id="terminal-diagnostics-field" class="terminal-switch" title="Records request/response settings and status, without keys, prompts, answers or reasoning text." data-i18n-title="Records request/response settings and status, without keys, prompts, answers or reasoning text.">
+                  <span data-i18n="Record channel metadata">Record channel metadata</span>
+                  <input name="channelDiagnostics" type="checkbox" role="switch" /><span class="terminal-switch-track"></span>
+                </label>
+                <label id="terminal-full-access-field" class="terminal-switch terminal-switch-danger" hidden>
+                  <span data-i18n="Allow full local access">Allow full local access</span>
+                  <input name="fullAccess" type="checkbox" role="switch" /><span class="terminal-switch-track"></span>
+                  <span id="terminal-full-access-warning" class="terminal-switch-note" data-i18n="Skips permission approval and can access files outside the workspace." hidden>Skips permission approval and can access files outside the workspace.</span>
+                </label>
+              </div>
+              <details class="terminal-more terminal-field-wide">
+                <summary data-i18n="More settings">More settings</summary>
+                <p id="terminal-create-context" hidden></p>
+                <div class="terminal-more-fields">
+                  <label class="terminal-field terminal-field-wide">
+                    <span data-i18n="Window title">Window title</span>
+                    <input name="title" type="text" maxlength="160" autocomplete="off" />
+                  </label>
+                  <label class="terminal-field">
+                    <span data-i18n="Model">Model</span>
+                    <input name="model" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Channel default" data-i18n-placeholder="Channel default" />
+                  </label>
+                  <label id="terminal-effort-field" class="terminal-field">
+                    <span data-i18n="Effort">Effort</span>
+                    <select name="effort" aria-describedby="terminal-effort-hint"></select>
+                  </label>
+                  <p id="terminal-effort-hint" class="muted terminal-field-wide" hidden></p>
+                  <label id="terminal-permission-field" class="terminal-field">
+                    <span data-i18n="Permissions">Permissions</span>
+                    <select name="permissionMode"></select>
+                  </label>
+                  <label id="terminal-compaction-field" class="terminal-field">
+                    <span title="New windows suggest 200,000 tokens. Leave blank for CLI defaults; 100,000–1,000,000 tokens. Codex uses a launch override; Claude environment overrides and compaction disables still apply." data-i18n="Auto-compaction window (tokens)" data-i18n-title="New windows suggest 200,000 tokens. Leave blank for CLI defaults; 100,000–1,000,000 tokens. Codex uses a launch override; Claude environment overrides and compaction disables still apply.">Auto-compaction window (tokens)</span>
+                    <input name="autoCompactTokens" type="number" min="100000" max="1000000" step="1" value="200000" placeholder="Native default" data-i18n-placeholder="Native default" aria-describedby="terminal-compaction-hint" />
+                  </label>
+                  <p id="terminal-compaction-hint" hidden data-i18n="New windows suggest 200,000 tokens. Leave blank for CLI defaults; 100,000–1,000,000 tokens. Codex uses a launch override; Claude environment overrides and compaction disables still apply.">New windows suggest 200,000 tokens. Leave blank for CLI defaults; 100,000–1,000,000 tokens. Codex uses a launch override; Claude environment overrides and compaction disables still apply.</p>
+                </div>
+                <div id="terminal-startup-options"></div>
+              </details>
+              <div class="terminal-field-wide terminal-create-actions">
+                <button id="terminal-create-submit" class="primary-button" type="submit" data-i18n="Create and open window">Create and open window</button>
+              </div>
+              <p id="terminal-create-feedback" class="form-feedback terminal-field-wide" role="status" hidden></p>
+              <p id="terminal-channel-error" class="form-feedback form-error terminal-field-wide" role="status" hidden></p>
+            </form>
+          </details>
+          <details id="terminal-connection" class="terminal-connection">
+            <summary data-i18n="Join from an existing window">Join from an existing window</summary>
+            <label class="terminal-field">
+              <span data-i18n="Client">Client</span>
+              <select id="terminal-connection-client"><option value="codex">Codex CLI</option><option value="claude">Claude Code</option><option value="antigravity">Antigravity</option><option value="desktop">Desktop</option></select>
+            </label>
+            <button id="terminal-connection-copy" class="primary-button" type="button" data-i18n="Copy setup for this window">Copy setup for this window</button>
+            <p id="terminal-connection-feedback" class="form-feedback" role="status" hidden></p>
+            <details id="terminal-connection-preview" class="connection-preview">
+              <summary data-i18n="View setup instructions">View setup instructions</summary>
+              <textarea id="terminal-connection-text" class="handoff-text" readonly aria-label="Connection instructions" data-i18n-aria-label="Connection instructions"></textarea>
+              <p class="muted" data-i18n="MCP participation does not give CLI Link control of an existing window's keyboard input.">MCP participation does not give CLI Link control of an existing window's keyboard input.</p>
+            </details>
+          </details>
+        </div>
+        <div class="terminal-list-heading">
+          <button id="terminal-select" class="text-action" type="button" aria-pressed="false" aria-controls="terminal-batch" hidden><i data-lucide="list-check"></i><span>Select</span></button>
+          <label class="panel-sort"
+            ><span data-i18n="Order">Order</span
+            ><select id="terminal-sort" aria-label="Window order" data-i18n-aria-label="Window order">
+              <option value="recent" data-i18n="Recent use">Recent use</option>
+              <option value="manual" data-i18n="Manual order">Manual order</option>
+            </select></label
+          >
+          <label class="terminal-archive-filter"><input id="terminal-show-archived" type="checkbox" /><span data-i18n="Show archived">Show archived</span></label>
+        </div>
+        <!-- Batch archive: rows are handled one at a time and each keeps its own result. -->
+        <div id="terminal-batch" class="terminal-batch" hidden>
+          <label class="terminal-batch-all"><input id="terminal-batch-all" type="checkbox" /><span id="terminal-batch-all-label">Select all</span></label>
+          <span id="terminal-batch-count" class="terminal-batch-count" role="status"></span>
+          <button id="terminal-batch-archive" class="text-action" type="button" hidden>Archive</button>
+          <button id="terminal-batch-restore" class="text-action" type="button" hidden>Restore</button>
+          <p id="terminal-batch-summary" class="form-feedback terminal-batch-summary" role="status" hidden></p>
+          <ul id="terminal-batch-results" class="terminal-batch-results" hidden></ul>
+        </div>
+        <p id="terminal-error" class="form-feedback form-error" role="status" hidden></p>
+        <p id="terminal-panel-feedback" class="form-feedback form-error" role="status" hidden></p>
+        <p id="terminal-notice" class="form-feedback" role="status" hidden></p>
+        <p id="terminal-reorder-hint" class="muted panel-help cli-only" data-i18n="Drag the handle to reorder, or focus it and press the up or down arrow key.">Drag the handle to reorder, or focus it and press the up or down arrow key.</p>
+        <!-- Only pending work no window has taken: one line, opened on demand. -->
+        <section id="unlinked-work" class="unpicked-work" hidden>
+          <button id="unlinked-toggle" class="text-action unpicked-toggle" type="button" aria-expanded="false" aria-controls="unlinked-rows"></button>
+          <div id="unlinked-rows" class="terminal-cards" role="list" hidden></div>
+        </section>
+        <div id="terminal-cards" class="terminal-cards"><p class="muted terminal-empty loading" role="status">Loading windows...</p></div>
+        <!-- The end of the list: older windows and conversations are read only when asked for. -->
+        <div id="terminal-older" class="terminal-older" hidden>
+          <button id="terminal-more" class="text-action" type="button" hidden></button>
+          <button id="terminal-history" class="text-action" type="button" aria-controls="conversation-workspace" aria-expanded="false" hidden></button>
+          <p id="terminal-history-note" class="muted" hidden></p>
+          <p id="terminal-gone" class="muted" hidden></p>
+        </div>
+        <section id="conversation-workspace" class="older-conversations" aria-label="Older conversations" data-i18n-aria-label="Older conversations" hidden></section>
+      </section>
+      <section id="work-metrics" class="view-metrics" aria-label="Work summary" data-i18n-aria-label="Work summary" hidden>
+        <button id="work-load-history" class="text-action" type="button" aria-controls="items">Search older records</button>
+        <span id="result-count" class="visually-hidden" role="status"></span>
+      </section>
+      <div class="workbench" hidden>
+        <section
+          class="listing"
+          aria-label="Items"
+          data-i18n-aria-label="Items"
+        >
+          <div class="list-heading">
+            <span id="list-label">Your work</span>
+            <label class="panel-sort"
+              ><span data-i18n="Order">Order</span
+              ><select id="work-sort" aria-label="Work order" data-i18n-aria-label="Work order">
+                <option value="recent" data-i18n="Recent use">Recent use</option>
+                <option value="manual" data-i18n="Manual order">Manual order</option>
+              </select></label
+            >
+            <label class="panel-archive-filter"
+              ><input id="work-show-archived" type="checkbox" /><span data-i18n="Show archived">Show archived</span></label
+            >
+            <button id="work-summary" class="text-action" type="button" hidden></button>
+          </div>
+          <p id="panel-feedback" class="form-feedback form-error" role="status" hidden></p>
+          <p class="muted panel-help" data-i18n="Archived work can be restored; execution continues." id="work-archive-help">Archived work can be restored; execution continues.</p>
+          <p id="reorder-hint" class="muted panel-help" data-i18n="Drag the handle to reorder, or focus it and press the up or down arrow key.">Drag the handle to reorder, or focus it and press the up or down arrow key.</p>
+          <div id="items" class="items"></div>
+          <button id="work-more" class="text-action" type="button" hidden></button>
+        </section>
+      </div>
+      <div id="work-delete-pending" role="status" hidden></div>
+      <dialog id="detail-dialog" class="detail-dialog terminal-sheet window-detail-sheet record-detail-sheet" aria-labelledby="detail-dialog-title">
+        <div class="detail-dialog-bar terminal-sheet-header">
+          <div class="record-toolbar-navigation terminal-sheet-heading">
+            <button id="detail-back" class="icon-button" type="button" aria-label="Back" title="Back" data-i18n-aria-label="Back" data-i18n-title="Back" hidden><i data-lucide="arrow-left"></i></button>
+            <span class="record-toolbar-label" data-i18n="Task records">Task records</span>
+          </div>
+          <div class="terminal-sheet-header-controls">
+            <button id="detail-pin" class="icon-button terminal-sheet-pin" type="button"></button>
+            <button
+              id="detail-close"
+              class="icon-button terminal-sheet-close"
+              type="button"
+              title="Close"
+              aria-label="Close"
+              data-i18n-title="Close"
+              data-i18n-aria-label="Close"
+            >
+              <i data-lucide="x"></i>
+            </button>
+          </div>
+        </div>
+        <section
+          id="detail"
+          class="detail"
+          aria-label="Selected item"
+          data-i18n-aria-label="Selected item"
+        >
+          <h2 id="detail-dialog-title" class="record-document-title" data-i18n="Details">Details</h2>
+          <div class="empty-detail">
+            <i data-lucide="panel-right"></i>
+            <h3>No item selected</h3>
+          </div>
+        </section>
+      </dialog>
+      <dialog id="gemini-extension-dialog" class="updates-dialog" aria-labelledby="gemini-extension-title">
+        <header class="updates-heading">
+          <h2 id="gemini-extension-title" data-i18n="Gemini extension">Gemini extension</h2>
+          <button id="gemini-extension-close" class="icon-button" type="button" aria-label="Close" data-i18n-aria-label="Close"><i data-lucide="x"></i></button>
+        </header>
+        <p id="gemini-extension-status" role="status" aria-live="polite"></p>
+        <div id="gemini-extension-folder" hidden></div>
+        <div class="updates-actions">
+          <button id="gemini-extension-rollback" class="text-action" type="button" hidden data-i18n="Roll back">Roll back</button>
+          <button id="gemini-extension-copy" class="primary-button" type="button" hidden></button>
+          <button id="gemini-extension-prepare" class="primary-button" type="button" hidden></button>
+        </div>
+      </dialog>
+      <dialog id="updates-dialog" class="updates-dialog" aria-labelledby="updates-title">
+        <header class="updates-heading">
+          <h2 id="updates-title" data-i18n="Version & updates">Version & updates</h2>
+          <button id="updates-close" class="icon-button" type="button" aria-label="Close" data-i18n-aria-label="Close"><i data-lucide="x"></i></button>
+        </header>
+        <p id="updates-current"></p>
+        <p id="updates-status" role="status" aria-live="polite"></p>
+        <p id="updates-last-check" class="muted" hidden></p>
+        <section id="updates-release" hidden>
+          <h3 id="updates-latest"></h3>
+          <div id="updates-notes" class="updates-notes"></div>
+          <p id="updates-notes-truncated" class="muted" hidden data-i18n="Open the release page for the complete notes.">Open the release page for the complete notes.</p>
+        </section>
+        <div class="updates-actions">
+          <button id="updates-check" class="text-action" type="button" disabled data-i18n="Check for updates">Check for updates</button>
+          <button id="updates-install" class="primary-button" type="button" hidden disabled data-i18n="Install update">Install update</button>
+          <a id="updates-release-link" class="text-action" target="_blank" rel="noopener noreferrer" hidden data-i18n="View release & download">View release & download</a>
+        </div>
+        <p class="muted" data-i18n="Update checks do not install software or stop running work.">Update checks do not install software or stop running work.</p>
+        <p id="updates-install-status" role="status" aria-live="polite" hidden></p>
+        <button id="updates-blocker" class="text-action" type="button" hidden></button>
+        <p id="updates-install-mode" class="muted"></p>
+        <p id="updates-read-only" class="muted" hidden data-i18n="Read-only panels show version information but cannot start an update check.">Read-only panels show version information but cannot start an update check.</p>
+      </dialog>
+      <details id="workspace-settings" class="workspace-settings">
+        <summary><i data-lucide="settings-2"></i><span data-i18n="External windows & channels">External windows & channels</span><span id="connection-summary" class="muted"></span></summary>
+        <div class="settings-grid">
+          <section class="connected-clients">
+            <h3 id="outside-windows-heading" data-i18n="External collaborators">External collaborators</h3>
+            <div id="agents" class="agents"></div>
+            <p id="external-connections-empty" class="settings-empty" data-i18n="No external collaborators are connected.">No external collaborators are connected.</p>
+            <button id="settings-manage-windows" type="button" class="text-action secondary-button" data-i18n="Manage windows">Manage windows</button>
+            <details class="connection-details">
+              <summary data-i18n="Connection details">Connection details</summary>
+              <div class="sidebar-footer">
+                <span class="workspace-identity"><span data-i18n="Default space">Default space</span> <span id="project" class="project-name" data-i18n="Connecting...">Connecting...</span></span>
+                <span id="coordinator-dot" class="dot"></span><span id="coordinator" data-i18n="Checking coordinator">Checking coordinator</span>
+                <span id="access-mode" class="access-mode" data-i18n="Local controls">Local controls</span>
+              </div>
+            </details>
+          </section>
+          <details id="cli-settings" class="cli-settings">
+            <summary><span data-i18n="Background CLI channels">Background CLI channels</span></summary>
+            <div class="cli-settings-body">
+              <h3 data-i18n="Default channels for background tasks">Default channels for background tasks</h3>
+              <form data-channel-form="codex" class="channel-form">
+                <label for="channel-codex">Codex CLI</label>
+                <select id="channel-codex" aria-label="Codex CLI channel" data-i18n-aria-label="Codex CLI channel"></select>
+                <button type="submit" class="text-action" data-i18n="Save channel">Save channel</button>
+                <p class="form-feedback" role="status"></p>
+              </form>
+              <form data-channel-form="claude" class="channel-form">
+                <label for="channel-claude">Claude Code</label>
+                <select id="channel-claude" aria-label="Claude Code channel" data-i18n-aria-label="Claude Code channel"></select>
+                <button type="submit" class="text-action" data-i18n="Save channel">Save channel</button>
+                <p class="form-feedback" role="status"></p>
+              </form>
+              <p class="settings-scope" data-i18n="Open CLI windows keep their own channels. App channels are managed in CC Switch.">Open CLI windows keep their own channels. App channels are managed in CC Switch.</p>
+              <span class="refresh-control">
+                <button id="refresh-channels" class="text-action" type="button" data-i18n="Refresh channels" aria-describedby="channel-refresh-status">Refresh channels</button>
+                <span id="channel-refresh-status" class="refresh-feedback" role="status" hidden></span>
+              </span>
+              <p id="channel-error" class="form-feedback form-error" role="status" hidden></p>
+            </div>
+          </details>
+          <section id="session-access-settings" class="session-access-settings">
+            <div class="session-access-heading">
+              <h3 data-i18n="Cross-session read">Cross-session read</h3>
+              <span id="session-access-summary" role="status"></span>
+              <button id="session-access-retry" type="button" class="text-action" hidden data-i18n-title="Reload settings" data-i18n-aria-label="Reload settings" title="Reload settings" aria-label="Reload settings"><i data-lucide="refresh-cw"></i></button>
+            </div>
+            <p class="settings-intro" data-i18n="All connected windows can read shared chats across projects. Messages may contain sensitive information.">All connected windows can read shared chats across projects. Messages may contain sensitive information.</p>
+            <label class="session-access-master">
+              <span data-i18n="Share all chats in selected clients">Share all chats in selected clients</span>
+              <input id="session-access-enabled" type="checkbox" role="switch" disabled />
+            </label>
+            <fieldset id="session-access-clients" class="session-access-clients" disabled>
+              <legend data-i18n="Client selection">Client selection</legend>
+              <label><input type="checkbox" value="codex-desktop" /><span>Codex Desktop</span></label>
+              <label><input type="checkbox" value="codex-cli" /><span>Codex CLI</span></label>
+              <label><input type="checkbox" value="claude" /><span>Claude Code</span></label>
+              <label><input type="checkbox" value="antigravity-app" /><span>agy App</span></label>
+            </fieldset>
+            <div class="session-access-allowed">
+              <h4 data-i18n="Individual access (independent of the switch)">Individual access (independent of the switch)</h4>
+              <form id="session-access-add">
+                <input id="session-access-id" aria-label="Chat reference" data-i18n-aria-label="Chat reference" placeholder="codex://threads/…" maxlength="128" autocomplete="off" required disabled />
+                <button type="submit" class="text-action" data-i18n="Share chat" disabled>Share chat</button>
+              </form>
+              <ul id="session-access-allowed-list"></ul>
+            </div>
+            <p id="session-access-feedback" class="form-feedback" role="status" hidden></p>
+          </section>
+        </div>
+      </details>
+      <footer class="page-footer">
+        <span id="updated" class="updated"></span>
+      </footer>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,52 @@
+name: Bug report / 问题报告
+description: Report a reproducible CLI Link problem / 提交可复现的问题
+body:
+  - type: markdown
+    attributes:
+      value: "Share only redacted diagnostics. Do not upload keys, private chats, full configuration, or your data directory. 请勿上传密钥、原始聊天、完整配置或数据目录。"
+  - type: input
+    id: version
+    attributes:
+      label: CLI Link version and release ID / 版本与构建
+      description: "Copy the current version and build ID from More → Updates. If unavailable, use releaseId in the matching .zip.build.json. 在「更多 → 版本更新」复制当前版本和构建标识。若无法查看，请使用对应 .zip.build.json 中的 releaseId。"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 使用环境
+      description: "Include the Windows version, portable or source installation, and the name and version of the affected client (Codex Desktop, Codex CLI, Claude Code, Antigravity App or CLI)."
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Affected step / 出错步骤
+      options:
+        - Panel startup or update / 面板启动或升级
+        - Native CLI startup or connection / 原生窗口启动或连接
+        - Task pickup or execution / 任务领取或执行
+        - Results or review / 结果或审查
+        - Recovery or handoff / 恢复或交接
+        - Work or conversation management / 工作或会话管理
+        - Other / 其他
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      description: "Use a minimal example without private project data."
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior / 预期与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics / 脱敏诊断（可选）
+      description: "Relevant error category or cropped screenshot only. Review for secrets and private content before posting."

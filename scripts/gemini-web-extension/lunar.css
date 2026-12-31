@@ -1,0 +1,122 @@
+/* CLI Link's local dashboard assets, shared by the toolbar and Options. */
+@font-face { font-family: Inter; font-weight: 400 600; font-display: swap; src: url("assets/lunar-ui.woff2") format("woff2"); }
+@font-face { font-family: "Cormorant Garamond"; font-weight: 400 600; font-display: swap; src: url("assets/lunar-serif.woff2") format("woff2"); }
+:root, :host {
+  color-scheme: light dark;
+  --ink: light-dark(#28272c, #e2e2e2);
+  --muted: light-dark(#625f66, #aaa7ad);
+  --line: light-dark(#49351f20, #ffffff20);
+  --surface: light-dark(#fffefa, #171717);
+  --glass: light-dark(#ffffff9e, #ffffff09);
+  --panel-radius: 18px;
+  --panel-fill: linear-gradient(145deg, #ffffffcd, #fffef970 65%, #ffffffab);
+  --glass-edge: light-dark(#ffffffcf, #ffffff1a);
+  --highlight: inset 0 1px 1px #ffffffad, inset 0 -1px 1px #ffffff80;
+  --lens: radial-gradient(ellipse 64% 55% at 18% 0%, #ffffffad, transparent),
+    linear-gradient(155deg, #ffffff64, transparent 56%, #ffffff40);
+  --track: light-dark(#81634213, #ffffff10);
+  --accent: light-dark(#885e32, #d8ae76);
+  --running: light-dark(#3b6e9c, #6fa6d6);
+  --action: light-dark(#2c2b30, #c2c2c2);
+  --action-hover: light-dark(#181818, #d8d8d8);
+  --action-text: light-dark(#fafafa, #0c0c0c);
+  --sky: linear-gradient(146deg, #ffffffb8, transparent 60%, #ffffff63),
+    linear-gradient(34deg, #f8f3ec, #faf8f4 39%, #fffefa 64%, #f5f3f1);
+  --moon: url("assets/lunar-moon-light.png");
+  --moon-alpha: .37;
+  --shadow: var(--highlight), 0 0 0 1px #49351f0b, 0 3px 5px -3px #503b231a, 0 10px 20px -14px #563d232a;
+  --ui: Inter, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --serif: "Cormorant Garamond", Georgia, serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root, :host {
+    --sky: radial-gradient(ellipse at 38% 28%, #1b1b1b, #121212 56%, #0f0f0f);
+    --moon: url("assets/lunar-moon-dark.png");
+    --moon-alpha: .24;
+    --panel-fill: linear-gradient(145deg, #303033af, #1c1c1f80 64%, #26262999);
+    --highlight: inset 0 1px #ffffff0d, inset 0 -1px 1px #0003;
+    --lens: linear-gradient(155deg, #ffffff14, transparent 60%, #ffffff06);
+    --shadow: var(--highlight), 0 3px 5px -3px #0006, 0 10px 22px -16px #0009;
+  }
+}
+.link-sky {
+  isolation: isolate;
+  position: relative;
+  font-family: var(--ui);
+  background: var(--sky) fixed;
+  color: var(--ink);
+}
+.link-sky::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  z-index: -1;
+  width: 170px;
+  aspect-ratio: 1;
+  right: 32px;
+  top: -48px;
+  opacity: var(--moon-alpha);
+  background: var(--moon) center / contain no-repeat;
+  border-radius: 50%;
+}
+@media (prefers-color-scheme: light) {
+  .link-sky::before { filter: brightness(.78) contrast(1.75); }
+}
+.link-panel, .link-sky .link-card {
+  border: 1px solid var(--glass-edge);
+  border-bottom-color: var(--line);
+  border-radius: var(--panel-radius);
+  background: var(--panel-fill);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(2px) saturate(115%);
+}
+.link-sky .link-card { backdrop-filter: blur(12px) saturate(115%); }
+dialog.link-dialog {
+  border: 0;
+  padding: 0;
+  max-width: 95vw;
+  border-radius: var(--panel-radius);
+  background: transparent;
+  box-shadow: 0 18px 54px #17171740;
+}
+.link-brand { display: flex; align-items: center; gap: 6px; font: 600 26px/1 var(--serif); white-space: nowrap; }
+.link-brand img { width: 25px; height: 25px; }
+.link-settings .link-card .text-amber-600 { color: var(--accent); }
+.link-settings .link-card :is(.bg-amber-50, .bg-green-50) {
+  border-radius: 14px;
+  border-color: var(--line);
+  background: var(--track);
+}
+.link-button {
+  cursor: pointer;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 7px 15px;
+  color: var(--ink);
+  font: 500 14px/1.4 var(--ui);
+  border: 1px solid var(--line);
+  border-top-color: var(--glass-edge);
+  border-radius: 999px;
+  background: var(--lens), var(--glass);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(7px) saturate(130%);
+}
+.link-button:hover:enabled { background-color: var(--track); }
+.link-button.primary {
+  background: linear-gradient(165deg, #ffffff14, transparent 52%, #ffffff06), var(--action);
+  color: var(--action-text);
+  border-color: #0002;
+  border-top-color: #ffffff29;
+  box-shadow: inset 0 1px 1px #ffffff29, inset 0 -2px 4px #0002, 0 5px 12px -5px #0004;
+}
+.link-button.primary:hover:enabled { background-color: var(--action-hover); }
+.link-button:active:enabled { box-shadow: inset 0 2px 5px #0003, 0 1px 1px var(--glass-edge); }
+.link-button:disabled { opacity: .48; cursor: not-allowed; }
+.link-sky :is(button, input, select, textarea, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  :root, :host { --panel-fill: var(--surface); --glass: var(--surface); --glass-edge: var(--line); --lens: none; --shadow: none; }
+  .link-panel, .link-sky .link-card, .link-button { backdrop-filter: none; }
+}

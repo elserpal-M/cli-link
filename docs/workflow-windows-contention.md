@@ -1,0 +1,13 @@
+# Windows workflow reads and atomic replacement
+
+Workflow snapshots on Windows acquire the existing project lock until their file handle closes. Writers already hold that lock, and reads inside a transaction reuse its in-memory state. Parsing happens after an external reader releases the lock. Other platforms retain their existing snapshot reads.
+
+This prevents cooperating readers from continuously occupying `workflow-state.json` while an acknowledgement or checkpoint attempts atomic replacement. Real Windows readers, including handles that allow delete sharing, reproduced `EPERM` after the existing 1.26-second retry window. Three bounded processes using the product snapshot API reproduced the failure against a synthetic 2.17 MB workflow. Those observations establish a reader-contention failure path, not the identity of every reader involved in a historical failure.
+
+The replacement algorithm and its bounded retries remain unchanged. Permanent permission failures or unrelated programs holding the file can still reject a write while preserving the previous state. Read-only queries can report the existing `LOCK_BUSY` error if a writer holds the project lock for longer than its timeout. Missing projects and legacy records retain their existing behavior; queries do not create workflow state or advance revisions.
+
+Registration and channel-preference queries reuse only their small saved fields from a validated projection. Reuse checks the exact file identity, size and nanosecond timestamps; on Windows it also takes the writer lock and rechecks that generation before accepting the fields. Transaction reads bypass the cache and see uncommitted state. Agent health and cooldown are evaluated on every call. The cache holds at most 32 projects, contains no tasks, messages or reports, and is cleared with the existing projection invalidation. Cold reads still copy and validate the complete JSON, one history record at a time; this is not a new on-disk index or a claim that cold I/O is gone.
+
+During lock acquisition, Windows can also reject opening an owner record while the previous owner deletes it. That `EPERM` uses the existing poll interval and original deadline. Unreadable ownership is treated as busy and never permits stale-lock reclamation.
+
+Deploy the updated reader code in long-running panel and MCP processes. Replacing an installed package does not reload a module already held by an existing process. Older writers already use the same project lock, so they cooperate with updated readers. Existing CLI work, attempt budgets, routes, checkpoints and native sessions must be preserved during any process refresh.

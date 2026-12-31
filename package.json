@@ -1,0 +1,63 @@
+{
+  "name": "kelivo-project-context-mcp",
+  "version": "0.3.110",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "src/",
+    "scripts/",
+    "web/",
+    "licenses/",
+    "portable/",
+    "test/",
+    "fixtures/desktop-worker.mjs",
+    "fixtures/portable-package.mjs",
+    "docs/",
+    "run-bridge-mcp.cmd",
+    "run-coordinator.cmd",
+    "manage-coordinator.ps1",
+    "DESKTOP_WORKFLOW.md",
+    "RELEASE_CHECKLIST.md",
+    "DEPENDENCY_LICENSES.md",
+    "NOTICE.md"
+  ],
+  "scripts": {
+    "check:images": "node --check src/image-assets.mjs",
+    "check:goal": "node --check src/desktop-goal.mjs && node --check scripts/connect-desktop.mjs",
+    "check:schedules": "node --check src/scheduled-sends.mjs && node --check scripts/scheduled-sends.mjs",
+    "check:recovery": "node --check src/recovery-errors.mjs && node --check src/codex-recovery.mjs && node --check src/codex-session-recovery.mjs && node --check src/recovery-policy.mjs && node --check src/recovery-channel.mjs && node --check web/recovery-guard-panel.js",
+    "check:diagnostics": "node --check src/capture-metadata.mjs && node --check src/channel-diagnostics.mjs && node --check src/response-replay-compatibility.mjs && node --check src/response-replay-fallback.mjs && node --check src/desktop-diagnostics.mjs && node --check scripts/desktop-diagnostics-runner.mjs && node --check scripts/response-replay-relay.mjs && node --check web/channel-diagnostics.js && node --check src/codex-routes.mjs && node --check src/channel-route-plan.mjs && node --check src/channel-route-writes.mjs && node --check src/channel-routes.mjs",
+    "check": "node scripts/check-syntax.mjs",
+    "check:portable": "node --check src/portable-package.mjs && node --check src/portable-state.mjs && node --check src/portable-update.mjs && node --check src/portable-host.mjs && node --check src/portable-process.mjs && node --check src/portable-lifecycle.mjs && node --check src/portable-shortcuts.mjs && node --check scripts/start-portable.mjs && node --check scripts/apply-portable-update.mjs && node --check scripts/build-portable.mjs && node --check portable/launcher.mjs && node --check src/portable-release.mjs && node --check portable/mcp-launcher.mjs && node --check scripts/install-mcp-entry.mjs",
+    "check:controller": "node --check scripts/open-claude-task.mjs && node --check src/desktop-create.mjs && node --check scripts/open-desktop-task.mjs && node --check scripts/settle-native-task.mjs && node --check scripts/native-tool.mjs",
+    "check:startup": "node --check src/cli-startup.mjs && node --check src/native-approvals.mjs && node --check src/codex-hook-trust.mjs && node --check web/native-approvals.js && node --check web/startup-options.js && node --check web/terminal-pending.js",
+    "check:work": "node --check src/work-delete-plan.mjs && node --check src/work-deletion.mjs && node --check web/work-delete.js",
+    "check:conversations": "node --check src/session-catalog.mjs && node --check web/conversations.js && node --check web/conversation-state.js",
+    "test": "node --test",
+    "coordinator": "node src/coordinator.mjs",
+    "connect:desktop": "node scripts/connect-desktop.mjs",
+    "open:desktop": "node scripts/open-desktop-task.mjs",
+    "connect:app": "node scripts/connect-antigravity-app.mjs",
+    "gemini:web": "node scripts/start-gemini-web.mjs",
+    "prepare:gemini-web-extension": "node scripts/prepare-gemini-web-extension.mjs",
+    "schedules": "node scripts/scheduled-sends.mjs",
+    "smoke:live": "node scripts/smoke-live.mjs --live",
+    "doctor": "node src/doctor.mjs --json",
+    "dashboard": "node src/dashboard.mjs",
+    "build:portable": "node scripts/build-portable.mjs",
+    "licenses": "node scripts/check-dependency-licenses.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "cross-spawn": "7.0.6",
+    "lucide": "1.42.0",
+    "sharp": "0.34.5",
+    "smol-toml": "1.8.0",
+    "yauzl": "3.2.0",
+    "zod": "4.1.5"
+  },
+  "devDependencies": {
+    "yazl": "3.3.1"
+  }
+}

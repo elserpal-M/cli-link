@@ -1,0 +1,58 @@
+{
+  "sourceCommit": "1891fb2c7e004fd6f536c821cc5282fa0877aa56",
+  "sourceFile": "src/desktop-wake.mjs",
+  "sourceSha256": "8524667a69b9de5ff9dc7ca8b5e80f321aca173a13b5a15026524f9aff1d384c",
+  "records": {
+    "desktop_quota_exhausted": {
+      "enabled": true,
+      "intervalSeconds": 3,
+      "maxMinutes": 1,
+      "attempts": 1,
+      "startedAt": "2026-09-25T00:00:00.000Z",
+      "nextAttemptAt": "2026-09-25T00:00:06.000Z",
+      "state": "waiting_for_user",
+      "code": "desktop_quota_exhausted",
+      "checkedAt": "2026-09-25T00:00:03.000Z",
+      "lastAttempt": {
+        "turnId": "failed-0",
+        "state": "sent",
+        "at": "2026-09-25T00:00:03.000Z"
+      },
+      "lastSentAt": "2026-09-25T00:00:03.000Z"
+    },
+    "desktop_other_failure": {
+      "enabled": true,
+      "intervalSeconds": 3,
+      "maxMinutes": 1,
+      "attempts": 1,
+      "startedAt": "2026-09-25T00:00:00.000Z",
+      "nextAttemptAt": "2026-09-25T00:00:06.000Z",
+      "state": "waiting_for_user",
+      "code": "desktop_other_failure",
+      "checkedAt": "2026-09-25T00:00:03.000Z",
+      "lastAttempt": {
+        "turnId": "failed-0",
+        "state": "sent",
+        "at": "2026-09-25T00:00:03.000Z"
+      },
+      "lastSentAt": "2026-09-25T00:00:03.000Z"
+    },
+    "desktop_interrupted": {
+      "enabled": true,
+      "intervalSeconds": 3,
+      "maxMinutes": 1,
+      "attempts": 1,
+      "startedAt": "2026-09-25T00:00:00.000Z",
+      "nextAttemptAt": "2026-09-25T00:00:06.000Z",
+      "state": "waiting_for_user",
+      "code": "desktop_interrupted",
+      "checkedAt": "2026-09-25T00:00:03.000Z",
+      "lastAttempt": {
+        "turnId": "failed-0",
+        "state": "sent",
+        "at": "2026-09-25T00:00:03.000Z"
+      },
+      "lastSentAt": "2026-09-25T00:00:03.000Z"
+    }
+  }
+}

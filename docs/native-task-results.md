@@ -1,0 +1,21 @@
+# Native task result ownership
+
+CLI Link already binds an owned CLI's task claim to its project, agent, terminal, run, runner PID and CLI PID. The `cli_link_update_task` endpoint checks that same native identity when reporting progress, a result or a block. A terminal restarted since the claim, a different terminal, a coordinator worker or an unclaimed task cannot borrow that claim.
+
+For both pickup and reporting, Windows process creation times are compared with this run's saved runner and CLI start events. If either PID now belongs to a later process, the request is rejected before spending an attempt or changing task state, even if the old heartbeat is still recent. Missing launch history or creation-time evidence keeps the existing run and live-PID checks; it does not prove that a process exited or that its PID was reused.
+
+The terminal lock is held while `updateTask` checks the current execution and commits under the workflow lock. The expected revision and execution attempt must still match. Native clients can omit `agentId`, `sender` and `replyToAgentId`. CLI Link derives the first two from the owned launch and sends the receipt to the task's saved recipient. A client can repeat that recipient as a check. Only the controller can change or clear it. A conflicting value is rejected before the task, result packet or notification is written.
+
+Reassigning a task, resetting its attempts or requeuing it belongs to the controller. The Desktop and coordinator retain their existing update paths, including recovery. Older independently connected clients with no native launch identity retain their existing behavior; this change is not a system-wide authorization sandbox or a substitute for task-specific review restrictions.
+
+After an execution-identity refusal, read the current window and task before continuing from the saved checkpoint. Do not create a replacement task, reset its attempts or mark work complete just to clear the refusal. A confirmed stopped execution can use the existing controller continuation path.
+
+An owned native executor reports successful work with `cli_link_update_task` and `status="completed"`. It must not request `awaiting_review` directly. If it does, the rejection explains the correct status; the executor reads the current revision and corrects its report on the same claim and attempt, without redoing the implementation or reclaiming work.
+
+Existing MCP processes keep their loaded code until the client next reconnects or resumes. Do not restart an active CLI just to apply this update. A successful native result still means only that the executor reported completion. When the task has checks, that report moves it to `awaiting_review` (`settlement.state=checks_pending`); it completes only after the controller settles it with `scripts/settle-native-task.mjs` (see [CC controller](cc-controller.md)). An independent review remains separate evidence.
+
+Ordinary `cli_link_send_message` calls from an owned Codex, CC or agy CLI use the same live-launch identity check. The supplied `fromAgentId` must match that window's agent in the bound project/root and current run. A mismatch, incomplete binding, replaced run, exited process or confirmed PID reuse is rejected before any message or workflow revision is written. The terminal lock remains held through the existing workflow commit; the legacy `bridge_send_message` alias follows the same handler. No alternative sender is silently substituted.
+
+Sending a question does not require a claim or a completed recovery-context read. It can address a peer's task, the coordinator or a project broadcast without claiming/completing work or changing attempts. Task claims/results still require the recovery context. Desktop and independently connected clients without a native terminal/run binding keep their existing path; this is launch-bound message attribution, not account authentication or a system-wide authorization sandbox. Historical messages are not rewritten or retrospectively authenticated.
+
+This closes the result ownership gap for existing native task pickup. It does not convert the coordinator's headless workers to interactive terminals or relax safe-mode, workspace trust or review tool restrictions.

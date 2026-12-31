@@ -1,0 +1,31 @@
+/* Behaviour and sizing for the read-only slice; design tokens remain the CC snapshot. */
+.tab[aria-pressed="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+.preview-label { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.search input { padding-left: 10px; }
+.load-status { margin: 0 16px 10px; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.load-status.error { color: var(--err); }
+.task-row, .cli-row { width: 100%; text-align: left; color: inherit; background: transparent; border: 0; border-bottom: 1px solid var(--line); font: inherit; }
+.task-row > *, .cli-row > * { min-width: 0; }
+.task-title, .sub, .conv-title { display: block; }
+.cli-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 130px; }
+.detail .back { display: inline-grid; flex: none; }
+.detail .row1 .status { margin-top: 3px; }
+.detail .row1 { flex-wrap: wrap; }
+.detail-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.dual dd, .section p { overflow-wrap: anywhere; }
+.associated { width: 100%; text-align: left; cursor: pointer; color: inherit; }
+.associated:hover { background: var(--hover); }
+.state-line { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+@media (max-width: 1180px) {
+  .cli-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .cli-row .c-conv { grid-column: 1; grid-row: 2; }
+  .cli-row .c-status { grid-column: 2; grid-row: 1; }
+}
+@media (max-width: 560px) {
+  .load-status { margin-left: 10px; margin-right: 10px; }
+  .topbar { gap: 5px; }
+  .tab { padding: 0 8px; }
+  .preview-label { font-size: 11px; }
+  .toolbar .filter { max-width: 100%; }
+  .detail .row1 .status { margin-left: 36px; }
+}

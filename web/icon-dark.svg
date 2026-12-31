@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- CLI Link — 深色背景版 -->
+  <defs>
+    <clipPath id="lower-half">
+      <rect x="0" y="512" width="1024" height="512"/>
+    </clipPath>
+  </defs>
+
+  <polyline points="724,200 364,512 724,824"
+    fill="none" stroke="#D8AE76" stroke-width="120"
+    stroke-linecap="round" stroke-linejoin="round"/>
+
+  <polyline points="300,200 660,512 300,824"
+    fill="none" stroke="#F2F0ED" stroke-width="120"
+    stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 层 3: < 下半部覆回（交锁） -->
+  <g clip-path="url(#lower-half)">
+    <polyline points="724,200 364,512 724,824"
+      fill="none" stroke="#D8AE76" stroke-width="120"
+      stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

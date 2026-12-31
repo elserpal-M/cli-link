@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["outcome", "summary", "verification", "reviewedSnapshot"],
+  "properties": {
+    "outcome": {"type": "string", "enum": ["done", "approved", "changes_requested", "needs_input", "blocked"]},
+    "summary": {"type": "string"},
+    "verification": {"type": "string"},
+    "reviewedSnapshot": {"type": "string"}
+  }
+}

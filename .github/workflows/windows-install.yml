@@ -1,0 +1,43 @@
+name: Windows installation acceptance
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: 'Bridge 验收/source'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: 'Bridge 验收/source'
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install locked dependencies without a shared cache
+        run: npm ci --cache "$env:RUNNER_TEMP/bridge-npm-cache"
+      - name: Syntax
+        run: npm run check
+      - name: Offline tests
+        run: npm test -- --test-concurrency=4
+      - name: Dependency licenses
+        run: npm run licenses
+      - name: Dashboard and MCP lifecycle
+        run: node scripts/verify-windows-ci.mjs --report "$env:RUNNER_TEMP/bridge-windows-report.json"
+      - name: Retain compact acceptance report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-acceptance-${{ github.run_id }}
+          path: '${{ runner.temp }}/bridge-windows-report.json'
+          if-no-files-found: warn
+          retention-days: 7

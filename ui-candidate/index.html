@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CLI Link · 只读候选</title>
+  <link rel="stylesheet" href="/ui-candidate/design.css">
+  <link rel="stylesheet" href="/ui-candidate/read-view.css">
+  <script type="module" src="/ui-candidate/read-app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand">CLI Link</span>
+    <nav class="tabs" aria-label="视图">
+      <button class="tab" data-view="tasks" aria-pressed="true">工作台<span class="count" id="count-tasks">…</span></button>
+      <button class="tab" data-view="terminals" aria-pressed="false">CLI<span class="count" id="count-terminals">…</span></button>
+    </nav>
+    <span class="spacer"></span>
+    <span class="preview-label">只读候选</span>
+    <button class="icon-btn" id="theme" aria-label="切换深浅色" title="切换深浅色">◐</button>
+    <button class="btn" id="refresh">刷新</button>
+  </header>
+  <div class="view" id="view">
+    <main class="main">
+      <div class="toolbar">
+        <label class="search"><input id="query" type="search" placeholder="搜索名称、项目" aria-label="搜索名称、项目"></label>
+        <select class="filter" id="project" aria-label="筛选项目"><option value="">全部项目</option></select>
+        <select class="filter" id="status" aria-label="筛选状态"><option value="">全部状态</option></select>
+      </div>
+      <p class="load-status" id="load-status" role="status">正在读取本机数据…</p>
+      <div class="list" id="list" aria-label="任务列表"></div>
+    </main>
+    <aside class="detail" id="detail" aria-label="详情"><div class="empty">选择一个任务查看详情</div></aside>
+  </div>
+</body>
+</html>
