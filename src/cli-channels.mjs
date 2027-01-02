@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { parse, stringify } from "smol-toml";
 import { resolveInstallationRoot, resolveNativeExecutable } from "./cli-installation.mjs";
+import { checkedTerminalHome } from "./terminal-home.mjs";
 import { prepareCodexShellEnvironment } from "./codex-shell.mjs";
 import { atomicWrite } from "./atomic-file.mjs";
 import { isMagpieChannelId, magpieAppKey, readMagpieChannels, readMagpieCodexCatalog } from "./magpie-channels.mjs";
@@ -432,10 +433,15 @@ async function reserveWorkerHome(installation, home) {
   };
 }
 
-function selectedHome(installationRoot, agentType, channelId, homeDirectory, freshHome) {
+async function selectedHome(installationRoot, agentType, channelId, homeDirectory, freshHome, terminalHomeRoot, terminalId) {
   const homes = path.join(installationRoot, "homes");
   const legacy = agentType === "codex" ? path.join(homes, channelDirectory(channelId))
     : path.join(homes, agentType, channelDirectory(channelId));
+  if (terminalHomeRoot !== undefined) {
+    if (freshHome) throw new CliChannelError("invalid_cli_configuration", "Worker homes use a separate root.");
+    const home = await checkedTerminalHome({ installationRoot, homeDirectory, terminalHomeRoot, terminalId });
+    return { home, legacy };
+  }
   if (freshHome) return { home: path.join(homes, "workers", randomUUID()), legacy };
   if (homeDirectory === undefined) return { home: legacy, legacy };
   if (typeof homeDirectory !== "string" || !path.isAbsolute(homeDirectory)) {
@@ -531,14 +537,14 @@ async function writeClaudeConnection(home, settings, connection, live = false) {
 
 // Claude reloads user settings into its running environment. Only the endpoint/authentication
 // changes here: model selection, permissions, hooks and the native session are left alone.
-export async function hotReloadClaudeChannel({ channelId, homeDirectory, installationRoot,
+export async function hotReloadClaudeChannel({ channelId, homeDirectory, installationRoot, terminalHomeRoot, terminalId,
   databasePath, baseEnv = process.env, magpie } = {}) {
   if (typeof homeDirectory !== "string") {
     throw new CliChannelError("invalid_cli_configuration", "A live channel change requires an existing isolated CLI home.");
   }
   const selected = await selectChannel({ agentType: "claude", channelId, databasePath, baseEnv, magpie });
   const installation = resolveInstallationRoot({ installationRoot, env: baseEnv });
-  const { home } = selectedHome(installation, "claude", channelId, homeDirectory, false);
+  const { home } = await selectedHome(installation, "claude", channelId, homeDirectory, false, terminalHomeRoot, terminalId);
   const settings = await readConfig(path.join(home, "settings.json"), "json");
   if (!settings) throw new CliChannelError("invalid_cli_configuration", "The running window's settings could not be found.");
   if (selected.source === "magpie" || settings.env?.ANTHROPIC_AUTH_TOKEN === magpieAppKey) {
@@ -551,7 +557,7 @@ export async function hotReloadClaudeChannel({ channelId, homeDirectory, install
 // env contains the selected credential and must go only to child-process spawning.
 // Store or display channel, never this entire return value.
 export async function prepareCliChannel({ agentType, channelId, baseEnv = process.env,
-  installationRoot, databasePath, homeDirectory, freshHome = false, routeConnection, adapterConnection, redactionConnection, model, effort, magpie, codexCatalogReader = readCcsCodexCatalog } = {}) {
+  installationRoot, databasePath, homeDirectory, terminalHomeRoot, terminalId, freshHome = false, routeConnection, adapterConnection, redactionConnection, model, effort, magpie, codexCatalogReader = readCcsCodexCatalog } = {}) {
   requireAgentType(agentType);
   if (typeof freshHome !== "boolean" || (freshHome && homeDirectory !== undefined)) {
     throw new CliChannelError("invalid_cli_configuration", "Choose either a fresh worker home or an explicit CLI home.");
@@ -579,7 +585,7 @@ export async function prepareCliChannel({ agentType, channelId, baseEnv = proces
     "Magpie channels use their local gateway directly. CC Switch diagnostic and compatibility routes are unavailable.");
   const installation = resolveInstallationRoot({ installationRoot, env: baseEnv });
   const executable = await nativeExecutable(agentType, installation, baseEnv);
-  const { home, legacy } = selectedHome(installation, agentType, selected.id, homeDirectory, freshHome);
+  const { home, legacy } = await selectedHome(installation, agentType, selected.id, homeDirectory, freshHome, terminalHomeRoot, terminalId);
   const releaseWorkerHome = freshHome ? await reserveWorkerHome(installation, home) : null;
   try {
     const prepared = await configureCliHome({ agentType, baseEnv, routeConnection, selected, modelAdapter, executable, codexCatalogReader, home, legacy, effort });

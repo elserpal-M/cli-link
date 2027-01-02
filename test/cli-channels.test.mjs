@@ -1,6 +1,8 @@
 import "./support/test-temp.mjs";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { newTerminalHome, terminalChannelPaths } from "../src/terminal-home.mjs";
 import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +12,36 @@ import { CliChannelError, listCliChannels, prepareCliChannel, hotReloadClaudeCha
 import { buildCcsCodexCatalog } from "../src/ccs-codex-catalog.mjs";
 
 const secret = "private-synthetic-channel-key";
+
+test("new terminal storage keeps native discovery, channel inheritance and worker scope independent", async t => {
+  const f = await fixture(t), parent = path.join(f.directory, "private homes");
+  await mkdir(parent);
+  const legacy = path.join(f.installationRoot, "homes", "fixture-any");
+  await mkdir(legacy, { recursive: true });
+  const prior = 'sandbox_mode = "read-only"\n';
+  await writeFile(path.join(legacy, "config.toml"), prior);
+  const baseEnv = { ...f.baseEnv, CLI_LINK_TERMINAL_HOME_ROOT: parent };
+  for (const agentType of ["codex", "claude"]) {
+    const id = randomUUID(), fields = await newTerminalHome(f.installationRoot, id, { baseEnv });
+    const binding = terminalChannelPaths({ installationRoot: f.installationRoot, id, ...fields });
+    const fresh = await f.prepare(agentType, "fixture-any", binding);
+    const key = agentType === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+    const file = agentType === "codex" ? "config.toml" : "settings.json";
+    assert.equal(fresh.executable, agentType === "codex" ? f.codexExe : f.claudeExe);
+    assert.equal(fresh.env[key], path.join(parent, id));
+    assert.ok((await readFile(path.join(parent, id, file))).length);
+    if (agentType === "codex") assert.equal(fresh.sandboxMode, "read-only");
+    else await hotReloadClaudeChannel({ ...f.options, ...binding, channelId: "fixture-any" });
+    const resumed = await f.prepare(agentType, "fixture-any", { ...binding, baseEnv: { ...baseEnv, CLI_LINK_TERMINAL_HOME_ROOT: "changed" } });
+    assert.equal(resumed.env[key], fresh.env[key]);
+    await assert.rejects(f.prepare(agentType, "fixture-any", { ...binding, terminalId: randomUUID() }), { code: "invalid_cli_configuration" });
+    await assert.rejects(f.prepare(agentType, "fixture-any", { homeDirectory: binding.homeDirectory }), { code: "invalid_cli_configuration" });
+  }
+  assert.equal(await readFile(path.join(legacy, "config.toml"), "utf8"), prior);
+  const worker = await f.prepare("codex", "fixture-any", { baseEnv, freshHome: true });
+  assert.equal(path.dirname(worker.env.CODEX_HOME), path.join(f.installationRoot, "homes", "workers"));
+  assert.equal(await worker.releaseWorkerHome(), true);
+});
 
 test("the exact Any Neon agy model requests the existing runner adapter even with diagnostics off", async t => {
   const f = await fixture(t), exe = path.join(f.directory, "agy.exe"); await writeFile(exe, "fixture only");

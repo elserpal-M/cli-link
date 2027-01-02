@@ -221,6 +221,14 @@ const translations = {
   "Conversation information": "会话信息",
   "Conversation link": "对话链接",
   "Link conversation": "关联",
+  "Auto-handoff on limit / no-compact": "撞限或禁压缩时自动换窗接续",
+  "Optional turn threshold (10–500)": "可选轮次阈值（10–500）",
+  "Use the turn threshold only": "仅按轮次阈值接续",
+  "Auto-handoff settings saved.": "已保存自动接续设置。",
+  "Save auto-handoff": "保存自动接续设置",
+  "Confirmed session limit or unsupported compaction": "已确认会话撞限或不支持压缩",
+  "Off by default. Reopen for managed control. Leave turns blank for limits only. Review or uncertain delivery stops automation; no automatic retry.": "默认关闭。重开窗口后启用托管控制。轮次留空时仅在撞限或禁压缩时接续。需要核对或投递不确定时即停止，不会自动重试。",
+  "Check the saved auto-handoff settings before trying again.": "请先核对已保存的自动接续设置，再决定是否重试。",
   "Conversation handoff": "接续操作",
   "In use": "当前使用",
   "Use conversation": "使用",
@@ -436,6 +444,7 @@ const translations = {
   "Channel updated for this session. If paused, send Continue in the same window.": "已更新本会话的渠道。若已暂停，在原窗口输入“继续”。",
   "Live channel changes require a running window with channel reload support. Reopen an older Codex window once to enable it.": "热切换需要正在运行的受支持窗口；旧版 Codex 窗口重新打开一次后即可使用。",
   "The window's isolated settings are invalid. Repair them before switching channels.": "此窗口的独立配置无效，请修复后再切换渠道。",
+  "Check the new terminal directory and local CLI settings.": "请检查新终端目录和本机 CLI 设置。",
   WORKSPACE: "工作区",
   "LOCAL WORKSPACE": "本地工作区",
   AGENTS: "执行端",
@@ -725,13 +734,29 @@ const translations = {
   "Select the text below to copy.": "可选中下方文本手动复制。",
   "Unable to load handoff. Refresh to try again.": "接手资料读取失败，请刷新后重试。",
   "Read at {time}": "读取于 {time}",
-  "Checkpoint from run {attempt}. Current files may have changed.": "检查点来自第 {attempt} 轮，当前文件可能已变化。",
+  "Checkpoint from run {attempt}. Current files may have changed.": "第 {attempt} 次执行的记录，文件可能已变动。",
   "Task changed since this context was read. Refresh before using it.": "资料读取后任务已有变化，使用前请刷新。",
   "Some context was shortened. The next agent must read the full task before acting.": "部分内容已缩短，接手端执行前须读取完整任务。",
   "Execution is still running. Follow its output before handing over.": "执行进程仍在运行，请先跟进输出再接手。",
   "This task already has a result. Reuse it; another run needs a new request.": "此任务已有结果，可直接复用；新一轮执行需要新的请求。",
   "The recorded processes have exited. Review the context before continuing.": "已记录的进程均已退出，继续前请先查看接手资料。",
   "Execution ownership needs confirmation before takeover.": "执行归属尚待确认，确认后再接手。",
+  "Review the existing handoff before continuing.": "请先核对上次接力。",
+  "Check the external handoff before continuing.": "请先核对外部工具的接力进度。",
+  "Handoff records conflict. Check the new session.": "接力记录有冲突，请核对新会话。",
+  "The checkpoint changed. Review the previous handoff.": "检查点已更新，请核对上次接力。",
+  "The task changed. Review the previous handoff.": "任务已更新，请核对上次接力。",
+  "Handoff cancelled before sending.": "接力已取消，指令未发送。",
+  "New session opened. The instruction was not sent.": "新会话已打开，指令未发送。",
+  "Handoff delivery is uncertain. Do not resend.": "接力是否送达还未确认，请勿重发。",
+  "Handoff queued. First turn not yet confirmed.": "接力指令已排队，首轮待确认。",
+  "Handoff delivered. First turn settings differ.": "已送达，首轮设置与原会话不一致。",
+  "Handoff delivered. The first turn failed.": "接力指令已送达，首轮执行失败。",
+  "Handoff delivered. The first turn was interrupted.": "接力指令已送达，首轮已中断。",
+  "Handoff delivered. Check first turn settings.": "接力指令已送达，首轮设置待核实。",
+  "First handoff turn finished. Check the task result.": "接力首轮已结束，请核对任务结果。",
+  "First handoff turn started with matching settings.": "接力首轮已开始，设置与原会话一致。",
+  "Handoff delivered. Check the new session.": "接力指令已送达，请核对新会话。",
   "I confirmed the original window has stopped working on this task.": "我已确认原窗口停止执行这项任务。",
   "Pause and keep progress": "暂停任务并保留进度",
   "Paused. Choose an executor when ready.": "任务已暂停，可选择接手窗口。",
@@ -3100,6 +3125,7 @@ function executionDetails(item) {
 }
 
 const continuationMessages = {
+  handoff_review_required: "Review the existing handoff before continuing.",
   execution_running: "Execution is still running. Follow its output before handing over.",
   execution_unknown: "Execution ownership needs confirmation before takeover.",
   native_executor_busy: "This CLI window is working on another task. Wait for it to finish before continuing this one.",
@@ -3123,6 +3149,7 @@ const continuationMessages = {
 };
 // These refusals occur in the transaction only after looking up the original request.
 const confirmedContinuationRejections = new Set([
+  "handoff_review_required",
   "execution_running", "execution_unknown", "native_executor_busy", "task_not_continuable", "workflow_busy",
   "implementation_not_ready", "review_not_current", "missing_execution_metadata", "no_eligible_agent",
   "task_revision_conflict", "agent_revision_conflict", "agent_not_eligible", "attempt_budget_exhausted",
@@ -3143,6 +3170,7 @@ function continuationBlock(item, entry) {
   if (!entry?.packet || entry.loading || entry.error) return "Read fresh handoff context before continuing.";
   if (handoffChanged(item, entry.packet)) return "Task changed since this context was read. Refresh before using it.";
   const continuation = entry.packet.continuation;
+  if (continuation?.reason === "handoff_review_required") return continuationMessages.handoff_review_required;
   if (item.executionObservation?.state === "running" && !continuation?.resumeCurrentAttempt) return continuationMessages.execution_running;
   if (item.executionObservation?.state === "unknown") return continuationMessages.execution_unknown;
   return continuation?.allowed ? null : continuationMessages[continuation?.reason] || continuationMessages.task_not_continuable;
@@ -3197,6 +3225,7 @@ function continuationControls(item, entry) {
     return block;
   }
   if (!["pending", "blocked", "in_progress"].includes(item.status)) return saved.feedback ? block : null;
+  if (entry.packet.continuation?.reason === "handoff_review_required") return saved.feedback ? block : null;
   block.append(element("h4", "section-label", t("Continue task")));
   const continuation = entry.packet.continuation;
   if (state.data?.readOnly || !continuation?.allowed) {
@@ -3379,6 +3408,25 @@ async function submitContinuation(item) {
 function handoffGuidance(packet) {
   const task = packet.task;
   const observed = packet.execution?.observation?.state;
+  const receipt = packet.autoHandoff;
+  if (task.status === "in_progress" && receipt) {
+    if (receipt.reason === "external_handoff") return "Check the external handoff before continuing.";
+    if (receipt.reason === "multiple_requests") return "Handoff records conflict. Check the new session.";
+    if (receipt.recordedDelivery === "not_sent") return receipt.stage === "stop_source"
+      ? "Handoff cancelled before sending." : "New session opened. The instruction was not sent.";
+    if (receipt.recordedDelivery !== "confirmed") return "Handoff delivery is uncertain. Do not resend.";
+    if (receipt.settingsAtReadback === "mismatch") return "Handoff delivered. First turn settings differ.";
+    if (receipt.reason === "checkpoint_changed") return "The checkpoint changed. Review the previous handoff.";
+    if (receipt.reason === "task_changed") return "The task changed. Review the previous handoff.";
+    if (receipt.proof === "first_turn_queued") return "Handoff queued. First turn not yet confirmed.";
+    if (receipt.firstTurnAtReadback === "failed") return "Handoff delivered. The first turn failed.";
+    if (receipt.firstTurnAtReadback === "interrupted") return "Handoff delivered. The first turn was interrupted.";
+    if (receipt.settingsAtReadback !== "matched") return "Handoff delivered. Check first turn settings.";
+    if (receipt.firstTurnAtReadback === "completed") return "First handoff turn finished. Check the task result.";
+    if (receipt.firstTurnAtReadback === "inProgress") return "First handoff turn started with matching settings.";
+    return "Handoff delivered. Check the new session.";
+  }
+  if (packet.continuation?.reason === "handoff_review_required") return continuationMessages.handoff_review_required;
   if (observed === "running") return "Execution is still running. Follow its output before handing over.";
   if (task.status === "completed") return "This task already has a result. Reuse it; another run needs a new request.";
   if (observed === "unknown") return "Execution ownership needs confirmation before takeover.";
@@ -3396,7 +3444,8 @@ function paintHandoff(body, item) {
     direction: focused.selectionDirection, scrollTop: focused.scrollTop,
   } : null;
   body.replaceChildren();
-  body.append(element("p", "muted", t("Reading or copying this context does not start a run.")));
+  if (!entry?.packet?.autoHandoff)
+    body.append(element("p", "muted", t("Reading or copying this context does not start a run.")));
   const actions = element("div", "handoff-actions");
   for (const [title, copy] of [["Copy handoff", true], ["Refresh handoff", false]]) {
     const button = element("button", copy ? "primary-button" : "text-action", t(entry?.loading ? "Loading handoff..." : title));
@@ -3412,10 +3461,12 @@ function paintHandoff(body, item) {
   }
   if (!entry?.packet) return;
   const packet = entry.packet;
-  body.append(element("p", "muted", t("Read at {time}", { time: date(entry.fetchedAt) })), element("p", "prose handoff-guidance", t(handoffGuidance(packet))));
+  body.append(element("p", "muted", t("Read at {time}", { time: date(entry.fetchedAt) })));
   if (handoffChanged(item, packet))
     body.append(element("p", "form-feedback form-error", t("Task changed since this context was read. Refresh before using it.")));
-  if (packet.requiresFullTaskBeforeAction)
+  else if (!entry.loading && !entry.error)
+    body.append(element("p", "prose handoff-guidance", t(handoffGuidance(packet))));
+  if (packet.truncatedPaths?.length || packet.requiresFullTaskBeforeAction && !packet.autoHandoff)
     body.append(element("p", "form-feedback form-error", t("Some context was shortened. The next agent must read the full task before acting.")));
   section(body, "Current blocking reason", packet.task.blockedReason);
   if (packet.checkpoint) {
@@ -3467,7 +3518,7 @@ async function loadHandoff(item, copy = false) {
       const current = await readTask(item.id, itemProject(item));
       if (state.selected === key && state.detailRequest === selection) state.detail = { ...current, project: itemProject(item), entity: "task" };
     }
-    if (copy && state.selected === key && state.detailRequest === selection) {
+    if (copy && state.selected === key && state.detailRequest === selection && !handoffChanged(state.detail, entry.packet)) {
       try {
         await navigator.clipboard.writeText(entry.text);
         entry.feedback = "Handoff copied for {title}.";
@@ -3476,8 +3527,8 @@ async function loadHandoff(item, copy = false) {
         entry.feedback = "Select the text below to copy.";
       }
     }
-  } catch {
-    entry.feedback = "Unable to load handoff. Refresh to try again.";
+  } catch (error) {
+    entry.feedback = error.code === "task_revision_conflict" ? "Task changed. Refresh and try again." : "Unable to load handoff. Refresh to try again.";
     entry.error = true;
   } finally {
     entry.loading = false;

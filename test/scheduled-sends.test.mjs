@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { scheduleSend, getScheduledSend, listScheduledSends, cancelScheduledSend, runDueScheduledSends, startScheduledSendMonitor } from "../src/scheduled-sends.mjs";
+import { transformScheduledSendReceipts } from "../src/project-receipt-transform.mjs";
 import { getTask, listTasks, registerAgent } from "../src/workflow.mjs";
 import { acquireDirectoryLock } from "../src/lock.mjs";
 
@@ -267,6 +268,73 @@ test("request replay is durable, concurrent creation deduplicates, and different
   assert.equal(f.sent[0].body, f.input.action.body);
 });
 
+test("moved schedules keep their original request identity and delivery state across two renames", async t => {
+  const f = await fixture(t);
+  const unknown = { ...f.input, requestId: "unknown", action: { ...f.input.action, body: "Synthetic uncertain send" } };
+  const task = { ...f.input, requestId: "future-task", scheduledAt: "2026-10-20T19:01:00.000Z",
+    action: { type: "task", agentType: "codex", channelId: "channel-a", cwd: f.cwd, goal: "Synthetic review task" } };
+  for (const request of [f.input, unknown, task]) await scheduleSend(f.root, request, f.deps);
+  f.advance(60000);
+  const queue = f.deps.queueScheduledTerminalMessage;
+  await runDueScheduledSends(f.root, { project: f.project }, { ...f.deps, queueScheduledTerminalMessage: async (store, input) => {
+    await queue(store, input);
+    return { state: input.body === unknown.action.body ? "unconfirmed" : "queued" };
+  } });
+  assert.equal(f.sent.length, 2);
+  let records = JSON.parse(await readFile(f.recordsPath, "utf8"));
+  assert.deepEqual(records.map(record => record.status), ["sent", "uncertain", "scheduled"]);
+  const originalRecords = records;
+  assert.equal(records[2].action.baseRef, f.git("rev-parse", "HEAD"));
+  assert.equal(records[2].action.model, f.channels[0].model);
+  const deps = { ...f.deps, listAgents: async () => assert.fail("A retry must never reserve a new schedule") };
+  for (const project of ["renamed", "renamed-again"]) {
+    const source = records, before = structuredClone(source);
+    records = transformScheduledSendReceipts(source, { fromProject: source[0].project, toProject: project });
+    assert.deepEqual(source, before);
+    assert.deepEqual(records, before.map(record => ({ ...record, project, fingerprintProject: f.project })));
+    assert.notEqual(records[2].action, source[2].action);
+    const folder = path.join(f.root, ".runtime", "scheduled-sends", project);
+    await mkdir(folder);
+    const file = path.join(folder, "records.json");
+    const saved = JSON.stringify(records);
+    await writeFile(file, saved);
+    for (const [index, request] of [f.input, unknown, task].entries()) {
+      const retry = { ...request, project, scheduledAt: new Date(request.scheduledAt).toISOString() };
+      const result = await scheduleSend(f.root, retry, deps);
+      assert.equal(result.duplicate, true);
+      for (const field of ["id", "requestId", "revision", "status", "delivery"])
+        assert.deepEqual(result.schedule[field], originalRecords[index][field] ?? (field === "delivery" ? null : undefined));
+      assert.equal(result.schedule.project, project);
+      assert.equal(Object.hasOwn(result.schedule, "fingerprintProject"), false);
+      await assert.rejects(scheduleSend(f.root, { ...retry, title: "Changed title" }, deps), { code: "schedule_request_conflict" });
+      await assert.rejects(scheduleSend(f.root, { ...retry, fingerprintProject: f.project }, deps), { code: "invalid_schedule_request" });
+    }
+    for (const change of [{ model: records[2].action.model }, { baseRef: records[2].action.baseRef }])
+      await assert.rejects(scheduleSend(f.root, { ...task, project, action: { ...task.action, ...change } }, deps),
+        { code: "schedule_request_conflict" });
+    assert.deepEqual(await runDueScheduledSends(f.root, { project }, deps), []);
+    assert.equal(await readFile(file, "utf8"), saved);
+  }
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.launches.length, 0);
+});
+
+test("schedule conversion rejects foreign, duplicate, incomplete and in-flight records", async t => {
+  const f = await fixture(t);
+  await scheduleSend(f.root, f.input, f.deps);
+  const [record] = JSON.parse(await readFile(f.recordsPath, "utf8"));
+  const move = { fromProject: f.project, toProject: "renamed" };
+  for (const changed of [{ project: "other" }, { schemaVersion: 2 }, { fingerprint: undefined }, { fingerprint: "invalid" },
+    { fingerprintProject: null }, { terminalId: randomUUID() }, { status: "unknown" }, { action: undefined }])
+    assert.throws(() => transformScheduledSendReceipts([{ ...record, ...changed }], move), { code: "invalid_scheduled_send_receipt" });
+  for (const changed of [{ requestId: "other" }, { id: "other" }])
+    assert.throws(() => transformScheduledSendReceipts([record, { ...record, ...changed }], move), { code: "invalid_scheduled_send_receipt" });
+  assert.throws(() => transformScheduledSendReceipts([{ ...record, status: "dispatching",
+    revision: record.revision + 1, dispatchedAt: record.scheduledAt }], move), { code: "unsupported_scheduled_send_state" });
+  assert.deepEqual(transformScheduledSendReceipts([], move), []);
+  assert.equal(f.sent.length, 0);
+});
+
 test("independent schedulers serialize dispatch; cancellation cannot race past an accepted send", async t => {
   const f = await fixture(t);
   const { schedule } = await scheduleSend(f.root, f.input, f.deps);
@@ -340,12 +408,17 @@ test("new tasks freeze commit and model, reserve a fresh native window, and forw
   assert.deepEqual(await listTasks(f.root, f.project), []);
   f.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "later");
   f.channels[0].model = "later-default";
+  const profile = path.join(f.root, "local-profile"), parent = path.join(f.root, "private-homes");
+  await mkdir(parent); await mkdir(path.join(profile, "CLI-Link"), { recursive: true });
+  await writeFile(path.join(profile, "CLI-Link", "terminal-homes.json"), JSON.stringify({ schemaVersion: 1, roots: { [f.root]: parent } }));
+  f.deps.baseEnv = { LOCALAPPDATA: profile };
   f.advance(60000);
   const [sent] = await runDueScheduledSends(f.root, { project: f.project }, f.deps);
   assert.equal(sent.status, "sent", JSON.stringify(sent)); assert.equal(sent.delivery.state, "launch_requested");
   assert.equal(f.launches.length, 1);
   const launch = f.launches[0];
   assert.equal(launch.id, saved.terminalId); assert.equal(launch.recover, true); assert.equal(launch.sandbox, "read-only");
+  assert.equal(launch.homeDirectory, path.join(parent, saved.terminalId));
   assert.equal(launch.model, "gpt-fixture"); assert.ok(launch.runId); assert.equal(launch.nativeSessionId, null);
   const task = await getTask(f.root, f.project, sent.taskId);
   assert.equal(task.targetAgentId, `terminal-codex-${saved.terminalId}`); assert.equal(task.replyToAgentId, "controller");

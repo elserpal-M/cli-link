@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { currentNoticeFilter, listAgents, listTasks, getTask, readTaskSnapshot, getTaskHandoff, addTaskInstruction, queueTaskContinuation, pauseUnverifiedClaim, selectCliChannelSettings, setCliChannel, createTask, createWorkflow, readWorkflowSnapshot, readWorkflowProjection, invalidateWorkflowProjections, selectTasks, selectAgents } from "./workflow.mjs";
 import { retiredWorkIds } from "./work-delete-plan.mjs";
 import { listCliChannels } from "./cli-channels.mjs";
+import { normalizeHandoffSettings, projectHandoffSettings } from "./codex-session-metrics.mjs";
+import { readTerminalAutoHandoffDiagnostics, projectTerminalAutoHandoffDiagnostics } from "./terminals.mjs";
 import { listTerminals, listTerminalSessions, scanTerminalRegistry, createTerminal, openTerminal, closeTerminalWindow, readTerminalWindowExit, readFailedTaskTarget, adoptClaudeSession, configureTerminal, configureTerminalNativeContact, manageTerminalSession, terminalConnectionInfo, linkTerminalDesktop, queueTerminalDesktop, startCodexInboxMonitor, readTerminalDiagnostics, readAntigravityTerminalModels, createTerminalDisplayObserver, continueTerminalTurn, readTerminalContinuation, interruptTerminalTurn, readTerminalInterruption, releaseTerminalInterruption } from "./terminals.mjs";
 import { listDesktopDiagnostics, readDesktopDiagnostics, configureDesktopDiagnostics, desktopDiagnosticAction, startDesktopDiagnosticsMonitor } from "./desktop-diagnostics.mjs";
 import { listChannelRoutes, applyChannelRoute } from "./channel-routes.mjs";
@@ -72,6 +74,8 @@ const assets = new Map([
   ["/recovery-guard-panel.js", ["../web/recovery-guard-panel.js", "text/javascript; charset=utf-8"]],
   ["/recovery-guard.css", ["../web/recovery-guard.css", "text/css; charset=utf-8"]],
   ["/channel-diagnostics.js", ["../web/channel-diagnostics.js", "text/javascript; charset=utf-8"]],
+  ["/codex-relay-rules.js", ["./codex-relay-rules.mjs", "text/javascript; charset=utf-8"]],
+  ["/recovery-errors.mjs", ["./recovery-errors.mjs", "text/javascript; charset=utf-8"]],
   ["/guard-incidents.js", ["../web/guard-incidents.js", "text/javascript; charset=utf-8"]],
   ["/terminal-status.js", ["../web/terminal-status.js", "text/javascript; charset=utf-8"]],
   ["/panel-order.js", ["../web/panel-order.js", "text/javascript; charset=utf-8"]],
@@ -161,6 +165,7 @@ const activityFailure = (activity) => "failure" in activity ? {
   ...("recovery" in activity ? { recovery: activity.recovery ? fields(activity.recovery, ["state", "attempts"]) : null } : {}),
 } : {};
 const publicTerminal = (terminal) => ({
+  ...projectHandoffSettings(terminal),
   ...fields(terminal, [
     "id", "project", "title", "titleSource", "agentType", "cwd", "selectedChannelId", "channelMode", "model", "revision", "agentId", "status",
     "nativeSessionId", "runId", "canOpen", "canConfigure", "canHotSwitch", "canManageSession", "canRemoveDeletedWindow", "requiresNewSession", "createdAt", "updatedAt", "lastUsedAt", "recordedModel", "modelSource",
@@ -311,6 +316,7 @@ function continuationError(error) {
   const messages = {
     execution_running: "Execution is still running. Wait before continuing.",
     execution_unknown: "Execution ownership is unknown. Verify the previous owner first.",
+    handoff_review_required: "Review the existing handoff before continuing.",
     native_executor_busy: "This CLI window is working on another task. Wait for it to finish before continuing this one.",
     task_not_continuable: "This task cannot be continued in its current state.",
     workflow_busy: "Another task in this workflow is still running.",
@@ -740,15 +746,19 @@ export function createDashboard({ root, project: defaultProject, readOnly = fals
           "/lunar-serif-sc.woff2", "/lunar-moon-light.png", "/lunar-moon-dark.png"].includes(url.pathname);
       if (!allowed) return send(404, { error: "Not found" });
     }
-    const terminalAction = control ? /^\/api\/terminals\/([a-z0-9][a-z0-9._-]{0,95})\/(open|adopt-session|configure|native-contact|session|desktop|takeover|models)$/i.exec(url.pathname) : null;
+    const handoffConfig = control && /^\/api\/terminals\/([0-9a-f-]{36})$/i.exec(url.pathname);
+    const terminalAction = handoffConfig ? [null, handoffConfig[1], "configure"] : control ? /^\/api\/terminals\/([a-z0-9][a-z0-9._-]{0,95})\/(open|adopt-session|configure|native-contact|session|desktop|takeover|models)$/i.exec(url.pathname) : null;
     // These preferences write their own files. Desktop guard actions retain
     // fresh registration/native checks; a heartbeat still changes the verified
     // workflow generation. Do not discard unchanged task history for each save.
-    const workflowControl = control && !["/api/panel-state", "/api/recovery-policy", "/api/desktop-recovery", "/api/session-access", "/api/portable/gemini"].includes(url.pathname);
+    // Reading the selected session requires local authorization but changes no dashboard state.
+    const handoffCheck = /^\/api\/terminals\/([0-9a-f-]{36})\/handoff-check$/i.exec(url.pathname);
+    const mutation = control && !handoffCheck;
+    const workflowControl = mutation && !["/api/panel-state", "/api/recovery-policy", "/api/desktop-recovery", "/api/session-access", "/api/portable/gemini"].includes(url.pathname);
     // A window settings save changes its card. A live channel switch also
     // updates the agent registration, so invalidate workflow reads before that write.
     let keepSettled = terminalAction?.[2] === "configure";
-    if (control) {
+    if (mutation) {
       activeControls++;
       if (workflowControl) activeWorkflowControls++;
       invalidateTerminalReads(workflowControl, keepSettled);
@@ -1189,6 +1199,23 @@ export function createDashboard({ root, project: defaultProject, readOnly = fals
             { error: messages[code] ?? "Native control is unavailable. Read the saved receipt; do not repeat an uncertain stop.", errorCode: code });
         }
       }
+      if (handoffCheck) {
+        if (!control) return send(405, { error: "Method not allowed" });
+        try {
+          const input = await controlInput(["project", "expectedRunId", "expectedSessionId"], 512);
+          if (url.search || typeof input.project !== "string" || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(input.project)
+            || input.expectedRunId === undefined || input.expectedSessionId === undefined)
+            return send(400, { error: "Invalid local control request" });
+          const check = terminalService.handoffCheck ?? readTerminalAutoHandoffDiagnostics;
+          const result = await check(root, { ...input, terminalId: handoffCheck[1] });
+          return send(200, projectTerminalAutoHandoffDiagnostics(result));
+        } catch (error) {
+          if (error.status && localControlMessages.has(error.message)) return send(error.status, { error: error.message });
+          const code = ["invalid_request", "terminal_not_found", "terminal_changed"].includes(error.code) ? error.code : "diagnostics_unavailable";
+          return send(code === "invalid_request" ? 400 : code === "terminal_not_found" ? 404 : code === "terminal_changed" ? 409 : 503,
+            { error: "Unable to check handoff.", errorCode: code });
+        }
+      }
       const windowExit = /^\/api\/terminals\/([0-9a-f-]{36})\/close$/i.exec(url.pathname);
       if (windowExit && ["GET", "POST"].includes(request.method)) {
         try {
@@ -1262,7 +1289,7 @@ export function createDashboard({ root, project: defaultProject, readOnly = fals
       if (request.method === "POST" && (url.pathname === "/api/terminals" || terminalAction)) {
         try {
           const action = terminalAction?.[2] || "create";
-          const keys = action === "create" ? ["agentType", "channelId", "channelMode", "cwd", "title", "model", "effort", "permissionMode", "sandbox", "approvalPolicy", "autoReceive", "recover", "channelDiagnostics", "autoCompactTokens", "fullAccess", "startup", "requestScope", "requestId", "taskId", "deferOpen"]
+          const keys = action === "create" ? ["agentType", "channelId", "channelMode", "cwd", "title", "model", "effort", "permissionMode", "sandbox", "approvalPolicy", "autoReceive", "recover", "channelDiagnostics", "handoffSettings", "autoCompactTokens", "fullAccess", "startup", "requestScope", "requestId", "taskId", "deferOpen"]
             : action === "models" ? ["project", "expectedRevision", "requestId", "sessionId"]
             : action === "adopt-session" ? ["project", "expectedRevision", "requestId", "sessionId", "confirmSessionId", "confirmedStopped", "sourceDirectory", "expectedSessionVersion", "sourceProcessIds"]
             : action === "native-contact" ? ["project", "expectedRevision", "requestId", "requestScope", "enabled", "expectedNativeSessionId", "expectedRunId", "expectedNativeContactVersion"]
@@ -1270,11 +1297,15 @@ export function createDashboard({ root, project: defaultProject, readOnly = fals
             : action === "takeover" ? ["project", "expectedRevision", "requestId", "threadId"]
             : action === "open" ? ["project", "expectedRevision", "requestId", "requestScope", "allowNewSession", "failedTask", "sessionId", "expectedSessionVersion", "taskId", "restartEmpty", "expectedRunId", "expectedTaskRevision", "nativeControl"]
             : action === "session" ? ["project", "expectedRevision", "requestId", "requestScope", "action", "expectedSessionVersion", "sessionId", "confirmSessionId", "removeEmptyWindow", "deleteWindow"]
-            : ["project", "expectedRevision", "requestId", "title", "channelId", "channelMode", "model", "effort", "permissionMode", "sandbox", "approvalPolicy", "autoReceive", "recover", "channelDiagnostics", "autoCompactTokens", "fullAccess", "startup", "requestScope", "applyToRunning", "expectedSessionVersion", "windowGroup"];
+            : ["project", "expectedRevision", "requestId", "title", "channelId", "channelMode", "model", "effort", "permissionMode", "sandbox", "approvalPolicy", "autoReceive", "recover", "channelDiagnostics", "handoffSettings", "autoCompactTokens", "fullAccess", "startup", "requestScope", "applyToRunning", "expectedSessionVersion", "windowGroup"];
           const input = await controlInput(keys);
           if (input.requestScope !== undefined && input.requestScope !== terminalRequestScope)
             return send(409, { error: "This saved request belongs to another panel. Open the original panel to confirm it.", errorCode: "terminal_scope_conflict" });
           delete input.requestScope;
+          if (handoffConfig && (!input.handoffSettings || Object.keys(input).some(key =>
+            !["project", "expectedRevision", "requestId", "handoffSettings"].includes(key))))
+            return send(400, { error: "Invalid auto-handoff settings.", errorCode: "invalid_request" });
+          if (input.handoffSettings !== undefined) normalizeHandoffSettings(input.handoffSettings);
           const desktopAction = input.action ?? "link";
           if (typeof input.requestId !== "string" || !/^[a-z0-9][a-z0-9._-]{0,95}$/i.test(input.requestId) ||
             (action !== "create" && (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1)) ||
@@ -1327,6 +1358,8 @@ export function createDashboard({ root, project: defaultProject, readOnly = fals
           });
         } catch (error) {
           if (error.status && localControlMessages.has(error.message)) return send(error.status, { error: error.message });
+          if (error.code === "invalid_request" && (handoffConfig || error.message?.includes("auto-handoff")))
+            return send(400, { error: "Invalid auto-handoff settings.", errorCode: "invalid_request" });
           const alias = {
             invalid_request: "invalid_terminal_request", revision_conflict: "terminal_revision_conflict",
             request_conflict: "terminal_request_conflict", terminal_busy: "terminal_running", channel_unavailable: "channel_not_found",
@@ -1370,7 +1403,8 @@ export function createDashboard({ root, project: defaultProject, readOnly = fals
             auto_receive_unsupported: "This client has no native inbox yet. Pick up its work manually.",
             recovery_unsupported: "Native recovery is unavailable for this CLI version.",
             compaction_unsupported: "This window option is available for Claude Code. Codex uses the selected channel's native compaction settings.",
-            invalid_cli_configuration: "The window's isolated settings are invalid. Repair them before switching channels.",
+            invalid_cli_configuration: !terminalAction ? "Check the new terminal directory and local CLI settings."
+              : "The window's isolated settings are invalid. Repair them before switching channels.",
             unsupported_approval_policy: "Choose on-request or never; current Codex CLI no longer accepts untrusted or on-failure.",
             channel_not_found: "This channel is no longer available. Refresh channels.",
             channel_catalog_unavailable: "CLI channels are unavailable. Check CC Switch or the local Magpie gateway and refresh.",
@@ -1774,7 +1808,10 @@ export function createDashboard({ root, project: defaultProject, readOnly = fals
           return send(400, { error: "Invalid task ID" });
         if (url.pathname === "/api/handoff") {
           try { return send(200, await getTaskHandoff(root, project, id, { dashboardControl: !readOnly })); }
-          catch { return send(404, { error: "Task not found" }); }
+          catch (error) {
+            if (error.code === "task_revision_conflict") return send(409, { error: "Task changed. Refresh and try again.", errorCode: error.code });
+            return send(404, { error: "Task not found" });
+          }
         }
         const related = url.pathname === "/api/task" ? url.searchParams.get("includeRelatedReports") ?? "false" : "false";
         if (!["true", "false", "linked"].includes(related)) return send(400, { error: "Invalid related report inclusion" });
@@ -2014,7 +2051,7 @@ export function createDashboard({ root, project: defaultProject, readOnly = fals
       if (response.headersSent) response.destroy();
       else send(500, { error: "Unable to read local CLI Link state" });
     } finally {
-      if (control) {
+      if (mutation) {
         activeControls--;
         if (workflowControl) activeWorkflowControls--;
         invalidateTerminalReads(workflowControl, keepSettled);

@@ -22,6 +22,13 @@ test("preview serves the actual frontend and rejects all service traffic and wri
   assert.equal(font.headers.get("content-type"), "font/woff2");
   assert.deepEqual(Buffer.from(await font.arrayBuffer()), await readFile(new URL("../web/lunar-ui.woff2", import.meta.url)));
   assert.match(index.headers.get("content-security-policy"), /connect-src 'self'/);
+  for (const [route, name] of [["/codex-relay-rules.js", "codex-relay-rules.mjs"], ["/recovery-errors.mjs", "recovery-errors.mjs"]]) {
+    const module = await fetch(base + route);
+    assert.match(module.headers.get("content-type"), /javascript/);
+    assert.equal(await module.text(), await readFile(new URL("../src/" + name, import.meta.url), "utf8"));
+  }
+  assert.equal((await fetch(base + "/src/recovery-errors.mjs")).status, 404);
+  assert.equal((await fetch(base + "/codex-handoff-pipeline.mjs")).status, 404);
   for (const route of ["/api/snapshot", "/api/session", "/api/terminals", "/api/panel-state", "/api/cli-channels"]) {
     assert.equal((await fetch(base + route)).status, 403, `GET ${route}`);
     assert.equal((await fetch(base + route, { method: "POST", body: "{}" })).status, 403, `POST ${route}`);

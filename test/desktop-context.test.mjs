@@ -358,7 +358,7 @@ test("the MCP reader cannot select another window or an obsolete run", async t =
   const deps = { ...f.deps, env, requireIdentity: true };
   assert.equal((await readTerminalDesktopContext(f.root, f.input, deps)).threadId, id);
   assert.equal((await readTerminalDesktopContext(f.root, f.input, { ...f.deps, env: { KELIVO_BRIDGE_RUN_ID: other } })).threadId, id);
-  for (const patch of [{ KELIVO_BRIDGE_RUN_ID: id }, { KELIVO_BRIDGE_AGENT_ID: "other" }, { KELIVO_BRIDGE_TERMINAL_ID: id }, { KELIVO_BRIDGE_ROOT: path.join(f.root, "elsewhere") }]) {
+  for (const patch of [{ KELIVO_BRIDGE_RUN_ID: id }, { KELIVO_BRIDGE_CHILD_ID: id }, { KELIVO_BRIDGE_AGENT_ID: "other" }, { KELIVO_BRIDGE_TERMINAL_ID: id }, { KELIVO_BRIDGE_ROOT: path.join(f.root, "elsewhere") }]) {
     await assert.rejects(readTerminalDesktopContext(f.root, f.input, { ...deps, env: { ...env, ...patch } }), { code: "terminal_identity_unconfirmed" });
     await assert.rejects(readTerminalDesktopContext(f.root, { ...f.input, threadId: id }, { ...deps, env: { ...env, ...patch } }), { code: "terminal_identity_unconfirmed" });
   }

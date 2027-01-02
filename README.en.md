@@ -8,7 +8,7 @@ Coordinate Codex Desktop, Codex CLI, Claude Code, Antigravity, and Gemini Web wh
 
 [简体中文](README.md) | **English**
 
-`Windows x64` · [`0.3.110 Pre-release`](docs/release-0.3.110.zh-CN.md) · [`MIT`](LICENSE) · `Portable ZIP (Node.js bundled)`
+`Windows x64` · [`0.3.111 release notes`](docs/release-0.3.111.zh-CN.md) · [`MIT`](LICENSE) · `Portable ZIP (Node.js bundled)`
 
 [Download ZIP](https://github.com/elserpal-M/cli-link/releases) · [Capabilities](#capabilities) · [Supported clients](#supported-clients) · [Quick start](#quick-start) · [Docs](#docs) · [Feedback](#feedback)
 
@@ -64,7 +64,7 @@ Each delivery records its Git snapshot, verification output, and review notes. L
 
 ### 1. Download the portable ZIP
 
-Open [GitHub Releases](https://github.com/elserpal-M/cli-link/releases), go to **0.3.110 → Assets**, and download `cli-link-0.3.110-windows-x64.zip` (Node.js included).
+Choose a published version in [GitHub Releases](https://github.com/elserpal-M/cli-link/releases). Under **Assets**, download `cli-link-<version>-windows-x64.zip` with Node.js included. Replace the example filename below with the one you downloaded.
 
 <details>
 <summary>Optional: Verify the SHA-256 checksum</summary>
@@ -72,7 +72,7 @@ Open [GitHub Releases](https://github.com/elserpal-M/cli-link/releases), go to *
 Download the matching `.zip.sha256` and `.zip.build.json` files from the same release into the same folder, then run in PowerShell:
 
 ```powershell
-$zip = 'cli-link-0.3.110-windows-x64.zip'
+$zip = 'cli-link-0.3.111-windows-x64.zip'
 $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
 $build = Get-Content -LiteralPath "$zip.build.json" -Raw | ConvertFrom-Json
@@ -106,7 +106,7 @@ Extract the archive into a permanent writable folder and double-click `Start.cmd
 
 | Topic | Guides |
 | --- | --- |
-| Install & updates | [Portable setup & backups](docs/PORTABLE.zh-CN.md) · [Updates & rollback](docs/UPDATES.zh-CN.md) · [Current preview](docs/CURRENT-RELEASE.zh-CN.md) · [0.3.110 release notes](docs/release-0.3.110.zh-CN.md) |
+| Install & updates | [Portable setup & backups](docs/PORTABLE.zh-CN.md) · [Updates & rollback](docs/UPDATES.zh-CN.md) · [Current preview](docs/CURRENT-RELEASE.zh-CN.md) · [0.3.111 release notes](docs/release-0.3.111.zh-CN.md) |
 | Client setup | [First task](docs/QUICKSTART.zh-CN.md) · [Result wakeup](docs/RESULT-WAKE-QUICKSTART.zh-CN.md) · [Antigravity](docs/ANTIGRAVITY.zh-CN.md) · [Gemini Web](docs/GEMINI-WEB.zh-CN.md) |
 | Guard & channels | [Session guard](docs/recovery-guard.md) · [Desktop recovery](docs/desktop-recovery.md) · [Auto channel fallback](docs/shared-fallback.zh-CN.md) · [Channel diagnostics & redaction](docs/CHANNEL-DIAGNOSTICS.zh-CN.md) |
 | Advanced & protocol | [Read-only chat sharing](docs/DESKTOP-CLI-LINK.zh-CN.md#跨会话只读) · [Session history](docs/CLI-HISTORY.zh-CN.md) · [Scheduled sends](docs/SCHEDULED-SENDS.zh-CN.md) · [Image optimization](docs/IMAGE-PATH-WORKFLOW.zh-CN.md) · [CLI reference](docs/CLI-REFERENCE.zh-CN.md) · [English technical reference](docs/TECHNICAL-REFERENCE.en.md) |

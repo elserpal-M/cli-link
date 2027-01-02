@@ -49,3 +49,32 @@ export const scheduleSendSchema = z.object({
   fromAgentId: id,
   action: scheduledActionSchema,
 }).strict();
+
+const scheduleStatuses = new Set(["scheduled", "dispatching", "sent", "failed", "uncertain", "cancelled"]);
+
+function validPersistedRecord(record, project) {
+  if (!record || typeof record !== "object" || Array.isArray(record) || record.schemaVersion !== 1
+    || typeof record.id !== "string" || !idPattern.test(record.id)
+    || typeof record.project !== "string" || record.project !== project
+    || (record.fingerprintProject !== undefined
+      && (typeof record.fingerprintProject !== "string" || !projectPattern.test(record.fingerprintProject)))
+    || typeof record.requestId !== "string" || typeof record.title !== "string"
+    || typeof record.scheduledAt !== "string" || typeof record.fromAgentId !== "string"
+    || typeof record.fingerprint !== "string" || !scheduleStatuses.has(record.status)
+    || !Number.isSafeInteger(record.revision) || record.revision < 1
+    || typeof record.createdAt !== "string" || typeof record.updatedAt !== "string"
+    || typeof record.terminalId !== "string") return false;
+  if (!scheduleSendSchema.safeParse({ project: record.project, requestId: record.requestId, title: record.title,
+    scheduledAt: record.scheduledAt, fromAgentId: record.fromAgentId, action: record.action }).success) return false;
+  return record.action.type !== "task" || typeof record.taskId === "string";
+}
+
+export function validPersistedScheduledSends(records, project) {
+  if (!Array.isArray(records)) return false;
+  const ids = new Set(), requestIds = new Set();
+  for (const record of records) {
+    if (!validPersistedRecord(record, project) || ids.has(record.id) || requestIds.has(record.requestId)) return false;
+    ids.add(record.id); requestIds.add(record.requestId);
+  }
+  return true;
+}

@@ -286,7 +286,10 @@ test("agy managed runner keeps its task, session and channel through compaction 
   await registerAgent(f.root, { project: terminal.project, agentId: "controller", agentType: "codex", runtime: "desktop" });
   let task = await createTask(f.root, { project: terminal.project, taskId: "owned-task", title: "Fixture", goal: "Local test only", cwd: f.cwd,
     targetAgentId: terminal.agentId, replyToAgentId: "controller" });
-  const config = await json(path.join((await json(file)).homeDirectory, ".gemini/config/mcp_config.json")), env = config.mcpServers.cli_link.env;
+  const configPath = path.join((await json(file)).homeDirectory, ".gemini/config/mcp_config.json");
+  const config = await json(configPath), env = config.mcpServers.cli_link.env;
+  config.mcpServers.other = { command: "keep" };
+  await writeFile(configPath, JSON.stringify(config));
   task = await claimTerminalTask(f.root, { project: task.project, taskId: task.id, agentId: terminal.agentId, expectedRevision: task.revision }, { ...deps, env });
   await saveTaskCheckpoint(f.root, { project: task.project, taskId: task.id, agentId: terminal.agentId, expectedRevision: task.revision,
     attempt: 1, summary: "Retain this checkpoint", nextAction: "Finish fixture" });
@@ -299,16 +302,32 @@ test("agy managed runner keeps its task, session and channel through compaction 
   await hook("Stop", { terminationReason: "model_stop", fullyIdle: true });
   await wait(async () => (await json(file)).compactionChange.state === "applied");
   assert.equal(calls[1].env.AGY_CLI_AUTO_COMPACT_OVERRIDE, "300000"); assert.ok(calls[1].args.includes(sessionId));
+  const firstReload = (await json(configPath)).mcpServers.cli_link.env;
+  assert.equal(firstReload.KELIVO_BRIDGE_CHILD_ID, calls[1].env.KELIVO_BRIDGE_CHILD_ID);
   assert.equal(calls[1].args.includes("--prompt-interactive"), false); assert.ok(calls[1].args.includes("--dangerously-skip-permissions"));
   await configure(null, "default"); await wait(async () => (await json(file)).compactionChange.state === "applied");
   assert.equal(calls[2].env.AGY_CLI_AUTO_COMPACT_OVERRIDE, undefined);
   const after = await getTask(f.root, task.project, task.id); assert.equal(after.attempts, 1); assert.deepEqual(after.checkpoint, before.checkpoint);
   assert.equal(after.run.runId, terminal.runId); assert.equal(after.replyToAgentId, "controller");
-  await updateTerminalTask(f.root, { project: task.project, taskId: task.id, expectedRevision: after.revision, status: "completed", summary: "Fixture done", verification: "Local simulation" }, { ...deps, env });
+  const finalConfig = await json(configPath), current = finalConfig.mcpServers.cli_link.env;
+  assert.deepEqual(finalConfig.mcpServers.other, config.mcpServers.other);
+  const report = { project: task.project, taskId: task.id, expectedRevision: after.revision, status: "completed", summary: "Fixture done", verification: "Local simulation" };
+  for (const stale of [env, firstReload])
+    await assert.rejects(updateTerminalTask(f.root, report, { ...deps, env: stale }), { code: "terminal_identity_unconfirmed" });
+  assert.equal(current.KELIVO_BRIDGE_CHILD_ID, calls[2].env.KELIVO_BRIDGE_CHILD_ID);
+  assert.notEqual(current.KELIVO_BRIDGE_CHILD_ID, firstReload.KELIVO_BRIDGE_CHILD_ID);
+  await updateTerminalTask(f.root, report, { ...deps, env: current });
   assert.equal((await readMessages(f.root, { project: task.project, toAgentId: "controller" })).length, 1);
   done(); await running;
   const card = (await listTerminals(f.root, task.project, deps, { client: "antigravity" })).terminals[0];
   assert.equal(card.nativeSessionId, sessionId); assert.equal(card.canAutoReceive, false); assert.equal(card.selectedChannelId, channel.id);
-  const reopened = await openTerminal(f.root, { project: task.project, terminalId: card.id, expectedRevision: card.revision, requestId: "reopen" }, deps);
+  const waitForExit = await openTerminal(f.root, { project: task.project, terminalId: card.id, expectedRevision: card.revision, requestId: "runner-still-live" }, deps);
+  assert.equal(waitForExit.action, "attention_required");
+  assert.equal((await json(file)).mcpChildId, current.KELIVO_BRIDGE_CHILD_ID);
+  alive.delete(deps.pid);
+  const reopened = await openTerminal(f.root, { project: task.project, terminalId: card.id, expectedRevision: waitForExit.terminal.revision, requestId: "reopen" }, deps);
+  assert.equal(reopened.action, "launched");
+  assert.notEqual(reopened.terminal.runId, terminal.runId);
   assert.equal(reopened.terminal.nativeSessionId, sessionId);
+  assert.equal((await json(file)).mcpChildId, undefined);
 });

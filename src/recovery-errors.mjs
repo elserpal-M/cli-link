@@ -7,10 +7,14 @@ export function normalizeRetryableErrors(value) {
   return [...new Map(value.map(item => [item.trim().toLowerCase(), item.trim()])).values()];
 }
 
+export function* failureHttpStatuses(message) {
+  if (typeof message !== "string") return;
+  for (const match of message.matchAll(/\b(?:HTTP(?:\/\d(?:\.\d)?)?\s*[:=]?\s*|(?:unexpected\s+)?status(?:\s+code)?\s*[:=]?\s*)([1-5]\d{2})\b|\b(429)\s*(?:[:(-]\s*)?too many requests\b|\b(402)\s*(?:[:(-]\s*)?payment required\b/ig))
+    yield Number(match[1] ?? match[2] ?? match[3]);
+}
+
 export function failureHttpStatus(message) {
-  if (typeof message !== "string") return null;
-  const match = message.match(/\b(?:HTTP(?:\/\d(?:\.\d)?)?\s*[:=]?\s*|(?:unexpected\s+)?status(?:\s+code)?\s*[:=]?\s*)([1-5]\d{2})\b|\b(429)\s*(?:[:(-]\s*)?too many requests\b|\b(402)\s*(?:[:(-]\s*)?payment required\b/i);
-  return match ? Number(match[1] ?? match[2] ?? match[3]) : null;
+  return failureHttpStatuses(message).next().value ?? null;
 }
 export const incompleteStream = message => typeof message === "string"
   && (/\bstream\s+disconnected\s+before\s+completion:\s*(?:stream\s+closed\s+before\s+response\.completed|Transport\s+error:\s*network\s+error:\s*error\s+decoding\s+response\s+body|error\s+sending\s+request\s+for\s+url)\b/i.test(message)
@@ -155,6 +159,7 @@ export function policyRejection(info, message) {
   if (/\bmisalignment[\s_-]*policy(?:[\s_-]*violation)?\b/i.test(value)) return "misalignment_policy";
   if (/\bcontent[\s_-]*(?:filter(?:ed)?|policy[\s_-]*violation)\b/i.test(value)) return "content_filter";
   if (/\bsafety[\s_-]*(?:policy|violation|filter)\b/i.test(value)) return "safety_policy";
+  if (/\byour\s+prompt\s+was\s+flagged\s+as\s+potentially\s+violating\s+our\s+usage\s+polic(?:y|ies)\b/i.test(value)) return "policy_violation";
   if (/\bpolicy[\s_-]*violation\b/i.test(value)) return "policy_violation";
   return null;
 }

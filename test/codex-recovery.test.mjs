@@ -1281,6 +1281,46 @@ test("a live window compatibility route preserves recovery without adopting anot
   }
 });
 
+test("external handoff owner prevents automatic replacement after a failed session", async t => {
+  const f = await fixture(t);
+  f.deps.readReplayRoute = async () => null;
+  f.turn({ failure: classifyCodexFailure("badRequest", mismatch) });
+  for (const handoffOwner of ["codex-relay", "unsupported", null]) {
+    await f.patch({ runnerCapabilities: ["fresh_session"], handoffOwner });
+    assert.equal((await f.pass()).code, "external_handoff");
+    const saved = await f.read();
+    assert.equal(saved.sessionRecovery, undefined);
+    assert.equal(saved.codexRecovery.attempts, 0);
+    assert.equal(saved.nativeSessionId, f.record.nativeSessionId);
+  }
+  assert.deepEqual(f.sends, []);
+  await f.patch({ handoffOwner: "cli-link" });
+  assert.equal((await f.pass()).code, "codex_session_recovery_pending");
+});
+
+test("external handoff owner change during turn inspection supersedes the old recovery decision", async t => {
+  const f = await fixture(t);
+  await f.patch({ runnerCapabilities: ["fresh_session"] });
+  const read = f.deps.readCodexTurn;
+  f.deps.readCodexTurn = async () => {
+    await f.patch({ handoffOwner: "codex-relay" });
+    return read();
+  };
+  f.deps.readReplayRoute = async () => null;
+  f.turn({ failure: classifyCodexFailure("badRequest", mismatch) });
+  assert.equal((await f.pass()).code, "codex_recovery_superseded");
+  assert.equal((await f.read()).sessionRecovery, undefined);
+  assert.deepEqual(f.sends, []);
+});
+
+test("external handoff owner still permits the configured same-session transient retry", async t => {
+  const f = await fixture(t);
+  await f.patch({ handoffOwner: "codex-relay", runnerCapabilities: ["fresh_session"] });
+  await f.pass(); await f.pass();
+  assert.deepEqual(f.sends, ["继续"]);
+  assert.equal((await f.read()).sessionRecovery, undefined);
+});
+
 test("failed compatible replay hands off once to a fresh session with the original claim and receipts", async t => {
   for (const message of [mismatch, encrypted]) await t.test(message === mismatch ? "resource" : "encrypted", async t => {
     const f = await fixture(t); f.deps.readReplayRoute = async () => "ready";

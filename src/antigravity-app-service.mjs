@@ -110,13 +110,17 @@ export function createAntigravityAppService(root, deps = {}) {
         const pending = binding.autoWake && (!events || events.keys.some(key => !binding.deliveries?.[key]));
         const retry = binding.recover && binding.recovery?.state === "waiting";
         const compactRequested = Boolean(binding.compaction?.pendingRequestId && binding.compaction.pendingRequestId !== binding.compaction.handledRequestId);
+        const compacting = ["sending", "sent"].includes(binding.compaction?.state);
+        if (compacting) waitMs = Math.min(waitMs, 2000);
         const key = project + ":" + row.agentId;
         const previous = observed.get(key), activity = binding.nativeActivity?.at;
         const watching = binding.autoWake && events?.pids.length > 0;
         const claim = watching ? entry.version + await claimPidState(events.pids, deps) : null;
-        if (!pending && !retry && !compactRequested && previous && previous.activity === activity && previous.claim === claim && now() - previous.at < 60000) continue;
+        if (!pending && !retry && !compactRequested && !compacting && previous && previous.activity === activity
+          && previous.claim === claim && now() - previous.at < 60000) continue;
         try {
           const result = await tickAntigravityApp(root, row, { ...deps, client, checkInbox: pending || watching });
+          if (result.state === "compacted") waitMs = Math.min(waitMs, 2000);
           if (pending && result.state === "empty") cache.delete(project);
           observed.set(key, { at: now(), activity, claim }); results.push({ project, agentId: row.agentId, state: result.state });
           if (result.waitMs > 0) waitMs = Math.min(waitMs, Math.max(250, result.waitMs));
@@ -138,6 +142,7 @@ export function createAntigravityAppService(root, deps = {}) {
       if (!pending && !reconcile && chat.effectiveAutoCompactTokens === null) continue;
       try {
         const result = await tickAntigravityAppRecentChat(root, chat, { ...deps, client, appSettings });
+        if (result.state === "compacted" || ["sending", "sent"].includes(chat.compaction?.state)) waitMs = Math.min(waitMs, 2000);
         if (result.state !== "watching" || pending) {
           results.push({ scope: "recent", conversationId: chat.conversationId, state: result.state });
         }

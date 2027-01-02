@@ -1005,11 +1005,14 @@ test("window listing keeps mixed client states and stable tie-breaking when time
     { agentType: "codex", status: "archived", title: "Pinned archive" },
   ];
   const rows = [];
+  const running = { runnerPid: 600101, cliPid: 600102, lastHeartbeatAt: new Date(fixture.deps.now()).toISOString() };
+  fixture.alive.add(running.runnerPid); fixture.alive.add(running.cliPid);
   for (const spec of specs) {
     const created = await fixture.create({ title: spec.title });
     rows.push({ ...created, ...spec });
     await fixture.changeRecord(created.terminal.id, { agentType: spec.agentType, status: spec.status,
-      createdAt: null, updatedAt: null, lastUsedAt: null, launchRequestedAt: null, runnerPid: null, cliPid: null });
+      createdAt: null, updatedAt: null, lastUsedAt: null, launchRequestedAt: null,
+      ...(spec.status === "running" ? running : { runnerPid: null, cliPid: null }) });
   }
   const pinnedId = rows[3].terminal.id;
   fixture.deps.readActivity = async () => null;

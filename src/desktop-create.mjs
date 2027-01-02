@@ -11,13 +11,14 @@ import { connectCurrentDesktop } from '../scripts/connect-desktop.mjs';
 import { automaticDeliveryAfter, getTask, listAgents, queueDesktopTask, readMessages, registerAgent, requiresTaskPreparation, updateTask } from './workflow.mjs';
 
 const ID = /^[a-z0-9][a-z0-9._-]{0,95}$/i;
+const PROJECT = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const comparablePath = value => process.platform === 'win32'
   ? path.toNamespacedPath(path.resolve(value)).toLowerCase() : path.resolve(value);
 const samePath = (a, b) => typeof a === 'string' && typeof b === 'string'
   && path.isAbsolute(a) && path.isAbsolute(b) && comparablePath(a) === comparablePath(b);
 const now = () => new Date().toISOString();
 function receiptFile(root, project, taskId) {
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(project ?? '') || !ID.test(taskId ?? ''))
+  if (!PROJECT.test(project ?? '') || !ID.test(taskId ?? ''))
     throw desktopError('invalid_desktop_create_request');
   return path.join(path.resolve(root), '.runtime', 'desktop-creations', project, `${taskId}.json`);
 }
@@ -92,14 +93,23 @@ export async function openDesktopTask(root, input, deps = {}) {
     || input.thinking !== undefined && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(input.thinking))
     throw desktopError('invalid_desktop_create_request');
   const fields = ['project', 'taskId', 'sourceAgentId', 'expectedSourceRevision', 'expectedRevision', 'appProjectId', 'model', 'thinking'];
-  const fingerprint = createHash('sha256').update(JSON.stringify(Object.fromEntries(fields.map(key => [key, input[key]])))).digest('hex');
+  const fingerprintInput = Object.fromEntries(fields.map(key => [key, input[key]]));
   await mkdir(path.dirname(file), { recursive: true });
   const unlock = await acquireDirectoryLock(file + '.lock', { waitMs: 15000 });
   let app;
   try {
     let receipt = await load(file);
+    // A migration can preserve the original request fingerprint without saving its inputs.
+    const fingerprintProject = receipt?.fingerprintProject;
+    const migrated = fingerprintProject !== undefined;
+    if (receipt && (receipt.project !== fingerprintInput.project || receipt.taskId !== fingerprintInput.taskId
+      || migrated && (typeof fingerprintProject !== 'string' || !PROJECT.test(fingerprintProject))))
+      throw desktopError('desktop_create_conflict');
+    if (migrated) fingerprintInput.project = fingerprintProject;
+    const fingerprint = createHash('sha256').update(JSON.stringify(fingerprintInput)).digest('hex');
     if (receipt && receipt.fingerprint !== fingerprint) throw desktopError('desktop_create_conflict');
-    if (receipt && receipt.state !== 'preparing') return view(receipt, true);
+    // A migrated receipt only answers the retry. It cannot start native work.
+    if (receipt && (migrated || receipt.state !== 'preparing')) return view(receipt, true);
     let task = await getTask(root, input.project, input.taskId);
     if (!receipt && task.revision !== input.expectedRevision) throw desktopError('desktop_task_revision_conflict');
     const cwd = task.workspacePath ?? task.cwd;

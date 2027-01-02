@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { open, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { acquireDirectoryLock } from "./lock.mjs";
@@ -97,6 +97,10 @@ async function readRecord(root, identity) {
     throw error;
   }
 }
+
+// Link a clean Codex SessionEnd to the immediately preceding observation
+// without copying its mailbox, approval or tool metadata into the exit.
+export const activityVersion = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 async function readActivityFile(record, { includePreviousIdentities = false } = {}) {
   let handle;
@@ -370,6 +374,8 @@ export async function observeTerminalEvent(root, identity, event, deps, loadLife
     const pendingSource = pending ? mailboxGeneration && mailboxSource(record, mailboxGeneration) : sameRun && previous?.mailboxSource;
     const activity = {
       schemaVersion: 1, source: agent.source, terminalId: record.id, runId: record.runId, sessionId: event.session_id,
+      ...(sameRun && record.agentType === "codex" && event.hook_event_name === "SessionEnd"
+        ? { previousActivityVersion: activityVersion(previous) } : {}),
       ...(valid(nativeEventId, UUID) ? { nativeEventId } : {}),
       phase: notice && event.hook_event_name === "Stop" ? "working" : extra?.retainedFailure ? "error" : phaseFor(event, sameRun ? previous : null, compaction),
       ...extra?.fields,

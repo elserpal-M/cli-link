@@ -72,6 +72,35 @@ async function fixture({ errorRules = false, open = {}, channels, rules } = {}) 
   return{state,guard,document,all,button,field,click,edit,control:id=>all().find(e=>e.dataset.guardControl===id)};
 }
 
+test("the guard shows one actionable Goal notice until native recovery, without suggesting a policy replay", async () => {
+  const f = await fixture(), row = f.state.rows[0];
+  Object.assign(row, { enabled: true, state: "waiting_for_user", reason: "desktop_policy_rejection" });
+  await f.guard.refresh();
+  assert.match(f.document.body.textContent, /Request refused by policy/);
+  assert.equal(f.button("Reconnect and continue"), undefined);
+  Object.assign(row, { goalStatus: "blocked", goalReason: "policy_rejection" });
+  for (const state of ["waiting_for_user", "running", "watching"]) {
+    row.state = state;
+    if (state !== "waiting_for_user") row.reason = null;
+    await f.guard.refresh();
+    assert.equal(f.document.body.textContent.match(/Goal blocked/g)?.length, 1);
+    assert.match(f.document.body.textContent, /after a policy refusal/);
+    assert.equal(f.button("Reconnect and continue"), undefined);
+  }
+  delete row.goalReason;
+  await f.guard.refresh();
+  assert.match(f.document.body.textContent, /Goal blocked\. Review the conversation/);
+  assert.doesNotMatch(f.document.body.textContent, /policy refusal/);
+  row.state = "waiting_for_retry";
+  await f.guard.refresh();
+  assert.doesNotMatch(f.document.body.textContent, /Goal blocked/);
+  row.state = "watching"; delete row.goalStatus;
+  f.state.now = Date.now() + 6000;
+  await f.guard.refresh({ passive: true });
+  assert.doesNotMatch(f.document.body.textContent, /Goal blocked|policy refusal/);
+  assert.deepEqual(f.state.requests, []);
+});
+
 test("switches submit only the selected window and revision and keep focus and row order",async()=>{
  const f=await fixture(),before=f.all().filter(e=>e.dataset.window).map(e=>e.dataset.window);
  const c=f.control("desktop:one");c.focus();c.checked=true;await c.fire("change");

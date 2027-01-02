@@ -1,7 +1,9 @@
 import "./support/test-temp.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -50,6 +52,91 @@ async function fixture(t) {
     } };
   return f;
 }
+
+async function stoppedFixture(t, type = "task_complete") {
+  const f = await fixture(t);
+  const { root, record, turn } = f;
+  const homeDirectory = path.join(root, "homes", "terminals", record.id);
+  await f.patch({ homeDirectory, installationRoot: root });
+  const rollout = path.join(homeDirectory, "sessions", "rollout-test.jsonl");
+  await mkdir(path.dirname(rollout), { recursive: true });
+  const timestamp = new Date(turn.completedAt).toISOString();
+  f.event = (type, turn_id, extra) => appendFile(rollout, JSON.stringify({ type: "event_msg", timestamp,
+    payload: { type, turn_id, ...extra } }) + "\n");
+  await writeFile(rollout, JSON.stringify({ type: "session_meta", payload: { id: record.nativeSessionId, source: "cli", cwd: root } }) + "\n");
+  await f.event("task_started", turn.id);
+  await f.event(type, turn.id, type === "turn_aborted" ? { reason: "interrupted" }
+    : { last_agent_message: null, error: { message: "本站不支持上下文压缩" } });
+  // Persisted thread metadata alone cannot distinguish a live unfinished
+  // turn from an error exit that didn't produce a Stop/PostCompact hook.
+  f.activity = { phase: "working", event: "PreCompact", updatedAt: new Date(turn.completedAt - 10).toISOString(),
+    compaction: { state: "started", updatedAt: new Date(turn.completedAt - 10).toISOString() } };
+  Object.assign(turn, { status: "interrupted", startedAt: turn.completedAt - 500, completedAt: null });
+  return f;
+}
+
+test("failed and aborted rollouts settle missing native completion times, including stale PreCompact", async t => {
+  for (const type of ["task_complete", "turn_aborted"]) {
+    const f = await stoppedFixture(t, type);
+    if (type === "turn_aborted") f.activity = { event: "Interrupt", phase: "idle" };
+    const result = await closeTerminalWindow(f.root, f.input, f.deps);
+    assert.equal(result.windowExit.delivery, "sent"); assert.equal(f.sends, 1);
+    const receipt = await readTerminalWindowExit(f.root, f.input);
+    assert.equal(receipt.windowExit.turnId, f.turn.id); assert.equal(receipt.windowExit.cli, "exited_normally");
+  }
+});
+
+test("a dated error cannot override a live turn, queue, newer hook, mismatched end or newer rollout work", async t => {
+  const f = await stoppedFixture(t);
+  const close = () => closeTerminalWindow(f.root, f.input, f.deps);
+  const busy = () => assert.rejects(close(), { code: "window_exit_busy" });
+  f.turn.threadStatus = "active"; await busy(); delete f.turn.threadStatus;
+  f.turn.status = "inProgress"; await busy(); f.turn.status = "failed";
+  f.queueBusy = true; await busy(); f.queueBusy = false;
+  f.activity = { phase: "working", updatedAt: new Date().toISOString() }; await busy();
+  f.activity = { phase: "idle", compaction: { state: "started", updatedAt: new Date().toISOString() } }; await busy();
+  f.activity = { phase: "idle" };
+  const original = f.turn.id;
+  f.turn.id = randomUUID(); await busy(); f.turn.id = original;
+  f.turn.completedAt = f.deps.now() - 1000;
+  await f.event("task_started", randomUUID());
+  await f.event("task_complete", f.turn.id, { error: "old turn" }); await busy();
+  assert.equal(f.sends, 0); assert.deepEqual((await f.read()).requests, []);
+});
+
+test("an empty native turn list can use the owned end only after an idle thread and empty queue", async t => {
+  const f = await stoppedFixture(t);
+  delete f.deps.readCodexTurn;
+  let status = "active", queue = [], reads = 0;
+  f.deps.resolveExecutable = async () => ({ path: "fixture-only" });
+  f.deps.spawnHistory = () => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+    child.stdin.once("finish", () => child.emit("close", 0));
+    child.stdin.on("data", line => {
+      const { id, method } = JSON.parse(line.toString());
+      if (!id) return;
+      const result = method === "initialize" ? {} : method === "thread/read" ? { thread: { id: f.record.nativeSessionId,
+        source: "cli", cwd: f.root, status: { type: status } } } : { data: method === "thread/queue/list" ? queue : [] };
+      if (method === "thread/turns/list") reads++;
+      child.stdout.write(JSON.stringify({ id, result }) + "\n");
+    });
+    return child;
+  };
+  const close = () => closeTerminalWindow(f.root, f.input, f.deps);
+  await assert.rejects(close(), { code: "window_exit_busy" });
+  status = "notLoaded"; queue = [{}]; await assert.rejects(close(), { code: "window_exit_busy" });
+  assert.equal(reads, 0);
+  queue = [];
+  const { windowExit } = await close();
+  assert.equal(windowExit.turnId, f.turn.id); assert.equal(windowExit.delivery, "sent"); assert.equal(reads, 2);
+});
+
+test("an intervening rollout start cancels an error-end close during the locked handshake", async t => {
+  const f = await stoppedFixture(t);
+  f.beforeNative = () => f.event("task_started", randomUUID());
+  const result = await closeTerminalWindow(f.root, f.input, f.deps);
+  assert.equal(result.windowExit.delivery, "not_sent"); assert.equal(f.sends, 0);
+});
 
 test("concurrent exit and receipt replay send once and retain original settings and history", async t => {
   const f = await fixture(t);

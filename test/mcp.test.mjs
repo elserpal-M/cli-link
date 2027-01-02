@@ -11,7 +11,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { acquireDirectoryLock } from "../src/lock.mjs";
-import { addTaskInstruction, registerAgent, sendMessage } from "../src/workflow.mjs";
+import { addTaskInstruction, registerAgent, resumeTerminalTaskRun, sendMessage } from "../src/workflow.mjs";
 import { scheduleSend } from "../src/scheduled-sends.mjs";
 import { createTerminal } from "../src/terminals.mjs";
 
@@ -367,6 +367,22 @@ test("MCP window queries bound recent results and expand history within the sele
   const expanded = await call({ project: "windows", client: "codex", limit: 30 }, "bridge_list_terminals");
   assert.equal(expanded.terminals.length, 21); assert.equal(expanded.hasMore, false);
   assert.ok(expanded.terminals.every(row => row.agentType === "codex" && row.project === "windows"));
+  const exact = { project: "windows", client: "codex", sessionIds: [stored.nativeSessionId.toUpperCase()], limit: 1 };
+  for (const name of ["cli_link_list_terminals", "bridge_list_terminals"]) {
+    const matched = await call(exact, name);
+    assert.deepEqual(matched.terminals.map(row => row.id), [stored.id]);
+    assert.equal(matched.total, 1); assert.equal(matched.hasMore, false);
+    for (const selection of [{ project: "other" }, { client: "claude" }, { terminalIds: [records[1].id] },
+      { sessionIds: [randomUUID()], projection: "summary" }]) {
+      const absent = await call({ ...exact, ...selection }, name);
+      assert.deepEqual(absent.terminals.map(row => row.id), []);
+      assert.equal(absent.total, 0); assert.equal(absent.hasMore, false);
+    }
+    for (const args of [{ sessionId: stored.nativeSessionId }, { nativeSessionIds: exact.sessionIds },
+      { sessionIds: [] }, { sessionIds: ["invalid"] }, { sessionIds: Array.from({ length: 21 }, () => randomUUID()) }])
+      assert.equal((await client.callTool({ name, arguments: args })).isError, true);
+  }
+  assert.deepEqual(await readFile(recordPath), before);
   const delivery = await call({ project: "windows", terminalId: records[0].id }, "cli_link_get_terminal_delivery");
   assert.equal(delivery.terminalId, records[0].id);
   assert.equal(delivery.inbox.holdReason, "automatic_receive_disabled");
@@ -405,6 +421,117 @@ test("MCP window queries bound recent results and expand history within the sele
   assert.equal(await readFile(workflowPath, "utf8"), "");
   assert.deepEqual(await readFile(recordPath), before, "queries do not change native window state");
 });
+
+// Both MCP clients outlive the original synthetic runner and CLI. A client
+// that reads the latest revision must still own that specific native run.
+for (const operation of ["save_checkpoint", "receive_task_instructions"]) {
+  test(`native progress binds ${operation} across a terminal restart, including the legacy alias`, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "native-progress-"));
+    const project = "fixture", agentId = "worker", terminalId = randomUUID(), source = randomUUID(), target = randomUUID();
+    const directory = path.join(root, ".runtime", "terminals", project);
+    await mkdir(directory, { recursive: true });
+    const registry = path.join(directory, terminalId + ".json"), workflow = path.join(root, project, "workflow-state.json");
+    const save = record => writeFile(registry, JSON.stringify(record));
+    const pair = [], clients = [];
+    const stopPair = async () => Promise.all(pair.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const exit = once(child, "exit");
+      child.stdin.end();
+      await exit;
+    }));
+    t.after(async () => {
+      await stopPair();
+      await Promise.all(clients.map(client => client.close()));
+    });
+    for (let i = 0; i < 2; i++) {
+      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+      pair.push(child);
+      await once(child, "spawn");
+    }
+    const record = { schemaVersion: 1, id: terminalId, project, agentId, agentType: "codex", status: "running",
+      runId: source, runnerPid: pair[0].pid, cliPid: pair[1].pid };
+    await save(record);
+    const connect = async (runId, childId) => {
+      const client = new Client({ name: "native-progress", version: "0.1.0" });
+      clients.push(client);
+      const env = { ...process.env, KELIVO_BRIDGE_ROOT: root, KELIVO_BRIDGE_PROJECT: project,
+        KELIVO_BRIDGE_AGENT_ID: agentId, KELIVO_BRIDGE_TERMINAL_ID: terminalId, KELIVO_BRIDGE_RUN_ID: runId };
+      if (childId) env.KELIVO_BRIDGE_CHILD_ID = childId;
+      delete env.KELIVO_BRIDGE_AUTO_RECEIVE;
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve("src/server.mjs")], cwd: root, env }));
+      return async (name, args, error) => {
+        const result = await client.callTool({ name, arguments: { project, ...args } });
+        if (error) {
+          assert.equal(result.isError, true, name);
+          assert.match(result.content[0].text, error);
+        } else {
+          assert.notEqual(result.isError, true, result.content[0]?.text);
+          return result.structuredContent.result;
+        }
+      };
+    };
+    const old = await connect(source);
+    await old("cli_link_register_agent", { agentId, agentType: "codex", runtime: "external" });
+    const task = await old("cli_link_create_task", { title: "Native progress", kind: "research", goal: "Keep one claim.",
+      targetAgentId: agentId, maxAttempts: 1 });
+    const ids = { taskId: task.id, agentId };
+    const claimed = await old("cli_link_claim_task", { ...ids, expectedRevision: task.revision });
+    await old("cli_link_save_checkpoint", { ...ids, attempt: 1, expectedRevision: claimed.revision, summary: "Previous work" });
+    await addTaskInstruction(root, { project, taskId: task.id, requestId: "extra", expectedRevision: claimed.revision, body: "Follow up" });
+    const args = expectedRevision => ({ ...ids, expectedRevision, ...(operation === "save_checkpoint"
+      ? { attempt: 1, summary: "Next work" } : { expectedAttempt: 1, instructionIds: ["extra"] }) });
+    const rejectBoth = async (client, revision, error) => {
+      const before = await readFile(workflow);
+      for (const prefix of ["cli_link_", "bridge_"]) await client(prefix + operation, args(revision), error);
+      assert.deepEqual(await readFile(workflow), before);
+    };
+    await stopPair();
+    const unread = await sendMessage(root, { project, fromAgentId: "sender", toAgentId: agentId, body: "After exit" });
+    const beforeAck = await readFile(workflow);
+    await old("cli_link_ack_message", { agentId, messageId: unread.id }, /runner and CLI are running/);
+    assert.deepEqual(await readFile(workflow), beforeAck);
+    await rejectBoth(old, claimed.revision, /runner and CLI are running/);
+    const next = { ...record, runId: target, runnerPid: process.ppid, cliPid: process.pid };
+    await save(next);
+    const current = await connect(target);
+    await rejectBoth(current, claimed.revision, /not owned by the current/);
+    const resumed = await resumeTerminalTaskRun(root, { project, ...ids, expectedRevision: claimed.revision,
+      attempt: 1, previousRun: claimed.run, terminalRun: { terminalId, runId: target, runnerPid: next.runnerPid, workerPid: next.cliPid } });
+    assert.equal(resumed.execution.startedAt, claimed.execution.startedAt);
+    assert.equal(resumed.checkpoint.sequence, 1);
+    const revision = (await old("cli_link_get_task", ids)).revision;
+    assert.equal(revision, resumed.revision);
+    await rejectBoth(old, revision, /launch is no longer current/);
+    await save({ ...next, cliPid: next.runnerPid, runnerPid: next.cliPid });
+    await rejectBoth(current, revision, /not owned by the current/);
+    await save({ ...next, sessionRecovery: { state: "ready" } });
+    await rejectBoth(current, revision, /read_session_handoff/);
+    // Even when the window, run, task and recorded PIDs all match, the old
+    // MCP server must not adopt the next child of the same runner.
+    const childId = randomUUID();
+    await save({ ...next, mcpChildId: childId });
+    await rejectBoth(current, revision, /launch is no longer current/);
+    const afterReload = await readFile(workflow);
+    await current("cli_link_read_messages", { toAgentId: agentId }, /no longer current/);
+    await current("bridge_ack_message", { agentId, messageId: unread.id }, /launch is no longer current/);
+    assert.deepEqual(await readFile(workflow), afterReload);
+    const replacement = await connect(target, childId);
+    assert.equal((await replacement("cli_link_ack_message", { agentId, messageId: unread.id })).status, "acked");
+    const result = await replacement("bridge_" + operation, args(revision));
+    if (operation === "save_checkpoint") {
+      assert.equal(result.checkpoint.sequence, 2);
+      assert.equal(result.checkpoint.summary, "Next work");
+    } else {
+      assert.equal(result.duplicate, false);
+      assert.equal((await replacement("cli_link_" + operation, args(revision))).duplicate, true);
+    }
+    const saved = await replacement("cli_link_get_task", ids);
+    assert.deepEqual(saved.run, resumed.run);
+    assert.equal(saved.attempts, 1);
+    assert.equal(saved.revision, revision);
+    assert.equal(saved.instructions[0].status, operation === "save_checkpoint" ? "queued" : "received");
+  });
+}
 
 test("native MCP claims, results and messages bind their launch without spending another attempt", async (t) => {
   for (const agentType of ["claude", "codex", "antigravity"]) await t.test(agentType, async () => {

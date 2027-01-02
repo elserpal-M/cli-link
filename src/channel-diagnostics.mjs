@@ -18,15 +18,14 @@ import { CORRELATION_HEADER, requestCorrelation, requestTurn } from "./request-c
 import { recordGuardIncident } from "./guard-incidents.mjs";
 import { createProxyAgents, proxySecrets, relayProxyEnvironment } from "./network-proxy.mjs";
 import { neonTransport, neonModelCatalog, prepareNeonRequest, startNeonStream } from "./neon-transport.mjs";
+import { DIAGNOSTIC_FILE_LIMIT, DIAGNOSTIC_LIMITS, diagnosticUuid as uuid, matchesStoredDiagnostics } from "./channel-diagnostics-storage.mjs";
+export { DIAGNOSTIC_LIMITS } from "./channel-diagnostics-storage.mjs";
 
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const PROJECT = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TASK = /^[a-z0-9][a-z0-9._-]{0,95}$/i;
 const HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"]);
-export const DIAGNOSTIC_LIMITS = Object.freeze({ records: 200, bytes: 2 * 1024 * 1024 });
 const finite = value => Number.isFinite(value) && value >= 0 ? value : 0;
 const safeText = (value, max = 200) => typeof value === "string" && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value) ? value : null;
-const uuid = value => typeof value === "string" && UUID.test(value) ? value : null;
 const timestamp = value => typeof value === "string" && value.length <= 32 && Number.isFinite(Date.parse(value)) ? value : null;
 const channelIdentity = value => Object.fromEntries(["id", "name", "host", "model", "protocol"].map(key => [key, safeText(value?.[key])]));
 const ENDPOINTS = ["/responses", "/responses/compact", "/models", "/chat/completions", "/messages", "/messages/count_tokens", "/generateContent", "/streamGenerateContent", "/countTokens"];
@@ -88,11 +87,9 @@ function publicSnapshot(value, includeRecords = true) {
 }
 async function readStored(file, identity) {
   try {
-    if ((await stat(file)).size > DIAGNOSTIC_LIMITS.bytes + 65536) throw fail("diagnostics_storage_unavailable");
+    if ((await stat(file)).size > DIAGNOSTIC_FILE_LIMIT) throw fail("diagnostics_storage_unavailable");
     const saved = JSON.parse(await readFile(file, "utf8"));
-    if (saved.schemaVersion !== 1 || saved.project !== identity.project || saved.terminalId !== identity.terminalId
-      || (saved.client ?? "codex-cli") !== (identity.client ?? "codex-cli") || saved.serviceId !== identity.serviceId
-      || !uuid(saved.runId) || !Array.isArray(saved.records)) throw fail("diagnostics_storage_unavailable");
+    if (!matchesStoredDiagnostics(saved, identity)) throw fail("diagnostics_storage_unavailable");
     return saved;
   } catch (error) { if (error.code === "ENOENT") return null; throw fail("diagnostics_storage_unavailable"); }
 }
@@ -106,7 +103,7 @@ function readLive(connection, action, includeRecords = true) {
       const chunks = []; let size = 0;
       res.on("data", chunk => {
         size += chunk.length;
-        if (size > DIAGNOSTIC_LIMITS.bytes + 65536) res.destroy(fail("diagnostics_unavailable"));
+        if (size > DIAGNOSTIC_FILE_LIMIT) res.destroy(fail("diagnostics_unavailable"));
         else chunks.push(chunk);
       });
       res.on("error", reject);

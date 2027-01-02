@@ -9,7 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  claimTerminalTask, updateTerminalTask, createTerminal, listTerminals, listTerminalSessions, openTerminal, configureTerminal, manageTerminalSession, terminalConnectionInfo, queueScheduledTerminalMessage,
+  claimTerminalTask, updateTerminalTask, createTerminal, listTerminals, listTerminalSessions, openTerminal, configureTerminal, configureTerminalHandoffOwner, manageTerminalSession, terminalConnectionInfo, queueScheduledTerminalMessage,
+  saveTerminalTaskCheckpoint, receiveTerminalTaskInstructions, acknowledgeTerminalMessage,
   readWindowsProcessStartTimes, readTerminalDelivery, readTerminalSessionHandoff, readFailedTaskTarget, configureTerminalRecovery, deliverCodexRecovery, deliverCodexInbox,
   nativeWindowCommand, nativeWindowFocusCommand, nativeCliCommand, launchNativeWindow, readWindowsTerminalDefaultProfile, runNativeCli, runOwnedTerminal,
 } from "../src/terminals.mjs";
@@ -29,8 +30,48 @@ import { activeWork } from "../src/portable-state.mjs";
 import { recoverInterruptedTasks } from "../src/workflow.mjs";
 import { configureRecoveryPolicy } from "../src/recovery-policy.mjs";
 import { codexControlArgs } from "../src/codex-live-control.mjs";
+import { terminalHandoffOwner } from "../src/codex-handoff-parity.mjs";
 
-test("runner cancels a requested fresh session when its error category is disabled before stopping", { timeout: 10000 }, async t => {
+test("session owner follows the saved Codex session across a real registry reopen with a synthetic child", async t => {
+  const f = await fixture(t);
+  const { terminal } = await createTerminal(f.root, f.input, f.deps);
+  const current = await startSynthetic(f, terminal);
+  const session = randomUUID(), project = f.input.project;
+  try {
+    const dir = path.join((await f.record(terminal.id)).homeDirectory, "sessions");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "rollout-" + session + ".jsonl"),
+      JSON.stringify({ type: "session_meta", payload: { id: session, cwd: f.cwd, source: "cli" } }) + "\n");
+  } finally { await current.finish(); }
+  const stopped = await f.record(terminal.id);
+  assert.equal(stopped.nativeSessionId, session);
+  const chosen = await configureTerminalHandoffOwner(f.root, { project, terminalId: terminal.id, requestId: randomUUID(),
+    expectedRunId: stopped.runId, expectedSessionId: session, expectedRevision: stopped.revision, expectedClaim: null,
+    handoffOwner: "codex-relay" }, { ...f.deps, withSourceLock: async (_, apply) => apply() });
+  assert.equal(chosen.duplicate, false);
+  const selected = await f.record(terminal.id);
+  assert.equal(terminalHandoffOwner(selected), "codex-relay");
+  assert.equal(f.launches.length, 1);
+  const reopened = await openTerminal(f.root, { project, terminalId: terminal.id, expectedRevision: selected.revision,
+    requestId: randomUUID() }, f.deps);
+  assert.equal(reopened.action, "launched");
+  const resumed = await startSynthetic(f, reopened.terminal);
+  try {
+    const actual = await f.record(terminal.id);
+    assert.notEqual(actual.runId, stopped.runId);
+    assert.equal(actual.nativeSessionId, session);
+    assert.equal(terminalHandoffOwner(actual), "codex-relay");
+    assert.deepEqual(actual.externalHandoffSessions, { [session]: actual.runId });
+    assert.equal(actual.homeDirectory, stopped.homeDirectory);
+    assert.deepEqual(resumed.invocations[0].args.slice(0, 2), ["resume", session]);
+  } finally { await resumed.finish(); }
+  assert.equal(terminalHandoffOwner(await f.record(terminal.id)), "codex-relay");
+});
+
+for (const [reason, scenario] of [
+  ["recovery_rule_disabled", "when its error category is disabled before stopping"],
+  ["external_handoff", "on ownership change before stopping"],
+]) test("runner cancels a requested fresh session " + scenario, { timeout: 10000 }, async t => {
   const f = await fixture(t);
   f.deps.codexQueueAvailable = true;
   f.deps.recoveryPollMs = 25;
@@ -40,6 +81,13 @@ test("runner cancels a requested fresh session when its error category is disabl
   let checked = 0;
   f.deps.confirmSessionRecovery = async () => {
     checked++;
+    if (reason === "external_handoff") {
+      const file = path.join(f.root, ".runtime/terminals", f.input.project, terminal.id + ".json");
+      const unlock = await acquireDirectoryLock(path.join(path.dirname(file), ".lock"));
+      try { await atomicWrite(file, JSON.stringify({ ...await f.record(terminal.id), handoffOwner: "codex-relay" })); }
+      finally { await unlock(); }
+      return;
+    }
     await configureRecoveryPolicy(f.root, { expectedRevision: 0, defaults: { intervalSeconds: 1, maxMinutes: 0, resumeGoal: false,
       errorRules: { builtin: ["rate_limit"], custom: [] } } });
   };
@@ -65,11 +113,21 @@ test("runner cancels a requested fresh session when its error category is disabl
     const after = await f.record(current.id);
     assert.equal(checked, 1); assert.equal(run.invocations.length, 1);
     assert.equal(run.invocations[0].signal.aborted, false);
-    assert.equal(after.codexRecovery.code, "recovery_rule_disabled");
-    assert.equal(after.sessionRecovery.state, "failed"); assert.equal(after.sessionRecovery.code, "recovery_rule_disabled");
+    assert.equal(after.codexRecovery.code, reason);
+    assert.equal(after.sessionRecovery.state, "failed"); assert.equal(after.sessionRecovery.code, reason);
     assert.deepEqual(after.codexRecovery.lastAttempt, { state: "queued", at, turnId: "older" });
     assert.equal(after.recover, true);
   } finally { await run.finish(); }
+});
+
+test("a fresh session startup prompt cannot be built for an external or unconfirmed owner", () => {
+  const record = { agentType: "codex", root: process.cwd(), cwd: process.cwd(), project: "fixture" };
+  for (const state of ["starting", "ready"]) {
+    const launch = handoffOwner => nativeCliCommand({ ...record, handoffOwner, sessionRecovery: { state } },
+      { executable: "fixture", channel: {} });
+    for (const owner of ["codex-relay", null]) assert.throws(() => launch(owner), { code: "external_handoff" });
+    for (const owner of ["cli-link", undefined]) assert.match(launch(owner).args.at(-1), /cli_link_read_session_handoff/);
+  }
 });
 
 const deferred = () => {
@@ -157,6 +215,9 @@ test("explicit first task replaces only the empty child once, preserving window 
     "selectedChannelId", "channelMode", "model", "effort", "fullAccess", "autoCompactTokens", "recover", "autoReceive", "recoverySettings"])
     assert.deepEqual(after[key], before[key], key);
   assert.equal(after.nativeSessionId, null); assert.notEqual(after.cliPid, before.cliPid);
+  assert.ok(after.mcpChildId);
+  assert.equal(f.calls[1].env.KELIVO_BRIDGE_CHILD_ID, after.mcpChildId);
+  assert.equal(f.calls[0].env.KELIVO_BRIDGE_CHILD_ID, undefined);
   assert.deepEqual(f.events.slice(0, 4), ["spawn0", "abort0", "exit0", "spawn1"]);
   assert.equal(f.launches.length, 1, "same OS window and runner, no second launcher");
   assert.equal(f.focuses.length, 0);
@@ -394,11 +455,21 @@ test("running compaction waits for idle, resumes the same conversation and prese
   assert.equal(after.run.runId, f.terminal.runId); assert.equal(after.run.workerPid, 300004);
   const record = await f.record(f.terminal.id);
   assert.equal(record.autoCompactTokens, 300000); assert.equal(record.nativeSessionId, f.sessionId); assert.equal(record.selectedChannelId, f.input.channelId);
+  assert.ok(args.includes(`mcp_servers.cli_link.env.KELIVO_BRIDGE_CHILD_ID=${JSON.stringify(record.mcpChildId)}`));
+  assert.equal(f.calls[1].env.KELIVO_BRIDGE_CHILD_ID, record.mcpChildId);
   f.advance(1000); await f.configure(null, "compact-default");
   await f.waitFor(async () => (await f.record(f.terminal.id)).compactionChange.state === "applied");
   assert.equal(f.calls.length, 3); assert.deepEqual(f.calls[2].args.slice(0,2), ["resume", f.sessionId]);
   assert.equal(f.calls[2].args.some(arg => arg.startsWith("model_auto_compact_token_limit=")), false);
   assert.equal((await f.record(f.terminal.id)).autoCompactTokens, null);
+  const progress = { project: task.project, taskId: task.id, agentId: f.terminal.agentId,
+    expectedRevision: task.revision, attempt: 1, summary: "Work after two reloads" };
+  const launch = index => ({ ...f.deps, env: { ...env, KELIVO_BRIDGE_CHILD_ID: f.calls[index].env.KELIVO_BRIDGE_CHILD_ID } });
+  for (const old of [0, 1]) await assert.rejects(saveTerminalTaskCheckpoint(f.root, progress, launch(old)), { code: "terminal_identity_unconfirmed" });
+  const saved = await saveTerminalTaskCheckpoint(f.root, progress, launch(2));
+  assert.equal(saved.checkpoint.sequence, before.checkpoint.sequence + 1);
+  assert.equal(saved.attempts, 1);
+  assert.equal(saved.run.workerPid, 300005);
 });
 
 test("running compaction does not report a spawn or a late Stop as applied", async t => {
@@ -502,9 +573,13 @@ test("running compaction reloads Claude on its existing heartbeat and preserves 
   assert.doesNotMatch(args.at(-1), /cli_link_get_task|cli_link_read_session_handoff/);
   const record = await f.record(f.terminal.id);
   assert.equal(record.selectedChannelId, "claude-a"); assert.equal(record.runId, f.terminal.runId);
+  const binding = args => JSON.parse(args[args.indexOf("--mcp-config") + 1]).mcpServers.cli_link.env;
+  assert.ok(record.mcpChildId);
+  assert.equal(binding(args).KELIVO_BRIDGE_CHILD_ID, record.mcpChildId);
   f.advance(1000); await f.configure(null, "claude-default");
   await f.waitFor(async () => (await f.record(f.terminal.id)).compactionChange.state === "applied");
   assert.equal(f.calls[2].args.includes("--autocompact"), false);
+  assert.notEqual(binding(f.calls[2].args).KELIVO_BRIDGE_CHILD_ID, record.mcpChildId);
 });
 
 test("running compaction does not promise to supersede Claude environment overrides", async t => {
@@ -703,16 +778,19 @@ test("Azure recovery starts a fresh owned child and keeps progress, claim, guard
     const after = await getTask(f.root, task.project, task.id);
     assert.equal(after.revision, before.revision); assert.equal(after.attempts, before.attempts); assert.deepEqual(after.checkpoint, before.checkpoint);
     assert.equal(after.replyToAgentId, "controller"); assert.equal(after.run.workerPid, 300004); assert.equal(after.run.runId, terminal.runId);
-    await assert.rejects(updateTerminalTask(f.root, { project: task.project, taskId: task.id, agentId: terminal.agentId, expectedRevision: after.revision, summary: "premature" }, { ...deps, env }), { code: "recovery_context_required" });
+    await assert.rejects(readTerminalSessionHandoff(f.root, { project: task.project, terminalId: terminal.id }, { ...deps, env }), { code: "terminal_identity_unconfirmed" });
+    const freshEnv = { ...env, KELIVO_BRIDGE_CHILD_ID: calls[1].env.KELIVO_BRIDGE_CHILD_ID };
+    assert.ok(freshEnv.KELIVO_BRIDGE_CHILD_ID);
+    await assert.rejects(updateTerminalTask(f.root, { project: task.project, taskId: task.id, agentId: terminal.agentId, expectedRevision: after.revision, summary: "premature" }, { ...deps, env: freshEnv }), { code: "recovery_context_required" });
     const desktop = await readTerminalSessionHandoff(f.root, { project: task.project, terminalId: terminal.id }, { ...deps, env: {} });
     assert.notEqual((await f.record(terminal.id)).sessionRecovery.state, "continued", "a controller read is not native pickup");
-    const context = await readTerminalSessionHandoff(f.root, { project: task.project, terminalId: terminal.id }, { ...deps, env });
+    const context = await readTerminalSessionHandoff(f.root, { project: task.project, terminalId: terminal.id }, { ...deps, env: freshEnv });
     assert.equal(context.sourceSessionId, oldId); assert.equal(context.currentSessionId, newId);
     assert.deepEqual(context.task.checkpoint, before.checkpoint); assert.match(JSON.stringify(context.messages), /original scope/);
     assert.doesNotMatch(JSON.stringify(context), /PRIVATE_REASONING|PRIVATE_TOOL_OUTPUT/); assert.deepEqual(desktop.messages, context.messages);
     assert.equal(context.earlierHistoryAvailable, true); assert.equal(context.nextBefore, 5);
     assert.match(context.messages.at(-1).text, /Completed progress 24/);
-    const earlier = await readTerminalSessionHandoff(f.root, { project: task.project, terminalId: terminal.id, before: context.nextBefore }, { ...deps, env });
+    const earlier = await readTerminalSessionHandoff(f.root, { project: task.project, terminalId: terminal.id, before: context.nextBefore }, { ...deps, env: freshEnv });
     assert.equal(earlier.nextBefore, null); assert.match(earlier.messages.at(-1).text, /Completed progress 4/);
     const stored = await f.record(terminal.id);
     assert.equal(stored.sessionRecovery.state, "continued"); assert.ok(stored.previousNativeSessionIds.includes(oldId));
@@ -1051,8 +1129,16 @@ for (const agentType of ["codex", "claude"]) test(`ordinary native reopen keeps 
       status: "completed", summary: "Remaining work completed" };
     await assert.rejects(updateTerminalTask(f.root, report, { ...f.deps, env: oldEnv }), { code: "terminal_identity_unconfirmed" });
     await assert.rejects(updateTerminalTask(f.root, report, { ...f.deps, env: newEnv }), /instructions must be incorporated/);
-    const received = await receiveTaskInstructions(f.root, { project: task.project, taskId: task.id, agentId: terminal.agentId,
-      expectedRevision: continued.revision, expectedAttempt: 1, instructionIds: ["after-process-exit"] });
+    const resume = { project: task.project, taskId: task.id, agentId: terminal.agentId, expectedRevision: continued.revision };
+    const instruction = { ...resume, expectedAttempt: 1, instructionIds: ["after-process-exit"] };
+    const checkpoint = { ...resume, attempt: 1, summary: "Remaining work verified" };
+    await assert.rejects(receiveTerminalTaskInstructions(f.root, instruction, { ...f.deps, env: oldEnv }), { code: "terminal_identity_unconfirmed" });
+    await assert.rejects(saveTerminalTaskCheckpoint(f.root, checkpoint, { ...f.deps, env: oldEnv }), { code: "terminal_identity_unconfirmed" });
+    assert.deepEqual(await getTask(f.root, task.project, task.id), continued);
+    const received = await receiveTerminalTaskInstructions(f.root, instruction, { ...f.deps, env: newEnv });
+    const next = await saveTerminalTaskCheckpoint(f.root, checkpoint, { ...f.deps, env: newEnv });
+    assert.equal(next.checkpoint.sequence, before.checkpoint.sequence + 1);
+    assert.deepEqual(next.execution, before.execution);
     const final = await updateTerminalTask(f.root, { ...report, expectedRevision: received.task.revision }, { ...f.deps, env: newEnv });
     assert.equal(final.task.status, "completed"); assert.equal(final.task.attempts, 1);
   } finally { close.resolve(); await running.catch(() => {}); f.alive.delete(400002); }
@@ -1578,6 +1664,9 @@ test("native task dispatch retains explicit access through undefined optional pe
 
 test("native review dispatch prepares its isolated workspace and replay opens no second window", async t => {
   const f = await fixture(t), project = f.input.project;
+  const parent = path.join(f.directory, "new-terminal-homes");
+  await mkdir(parent);
+  f.deps.baseEnv.CLI_LINK_TERMINAL_HOME_ROOT = parent;
   const git = args => {
     const result = spawnSync("git", args, { cwd: f.cwd, encoding: "utf8", windowsHide: true });
     assert.equal(result.status, 0, result.stderr);
@@ -1591,6 +1680,8 @@ test("native review dispatch prepares its isolated workspace and replay opens no
   const input = { project, taskId: task.id, agentType: "codex", title: task.title, cwd: f.cwd, channelId: "codex-a", dispatchKey: task.revision };
   const opened = await openNativeTask(f.root, input, f.deps);
   const prepared = await getTask(f.root, project, task.id);
+  assert.equal((await f.record(opened.terminal.id)).homeDirectory, path.join(parent, opened.terminal.id));
+  delete f.deps.baseEnv.CLI_LINK_TERMINAL_HOME_ROOT;
   assert.ok(prepared.workspacePath); assert.notEqual(path.resolve(prepared.workspacePath), path.resolve(f.cwd));
   assert.equal(path.resolve(f.launches[0].cwd), path.resolve(prepared.workspacePath));
   assert.equal((await openNativeTask(f.root, input, f.deps)).terminal.id, opened.terminal.id);
@@ -1621,6 +1712,7 @@ test("native task helper preserves explicit compaction thresholds and leaves omi
 test("native task helper opens a window while a watch coordinator holds its lock, without exposing the task to it", async t => {
   const f = await fixture(t);
   const project = f.input.project;
+  const { parent } = await useLocalTerminalStorage(f);
   await mkdir(f.root, { recursive: true });
   const releaseCoordinator = await acquireDirectoryLock(path.join(f.root, ".coordinator.lock"), { waitMs: 0 });
   t.after(() => releaseCoordinator());
@@ -1640,6 +1732,7 @@ test("native task helper opens a window while a watch coordinator holds its lock
   const input = { ...base, taskId: "while-coordinating" };
   const [result, replay] = await Promise.all([openClaudeTask(f.root, input, deps), openClaudeTask(f.root, input, deps)]);
   assert.equal(f.launches.length, 1, "concurrent replays of one delegation open one window");
+  assert.equal(f.launches[0].homeDirectory, path.join(parent, result.terminalId));
   assert.equal(replay.terminalId, result.terminalId);
   assert.ok(seen.length >= 2);
   for (const [agentId, action] of seen) {
@@ -1742,13 +1835,71 @@ test("a deferred window can receive its real first task before one native launch
   assert.equal(f.launches.length, 1);
 });
 
+async function useLocalTerminalStorage(f) {
+  const parent = path.join(f.directory, "local-homes");
+  const profile = path.join(f.directory, "app-data");
+  const file = path.join(profile, "CLI-Link", "terminal-homes.json");
+  await mkdir(parent); await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({ schemaVersion: 1, roots: { [f.root]: parent } }));
+  f.deps.baseEnv.LOCALAPPDATA = profile;
+  return { parent, file };
+}
+
+test("panel storage comes from this data root and a replay keeps its saved home after local rollback", async t => {
+  const f = await fixture(t), { parent, file } = await useLocalTerminalStorage(f);
+  const server = createDashboard({ root: f.root, project: f.input.project,
+    terminalService: { create: (root, input) => createTerminal(root, input, f.deps) },
+    desktopWakeService: { monitor: () => ({ close() {} }) },
+    updateService: { getStatus: () => ({ configured: false }), close() {} } });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const url = "http://127.0.0.1:" + server.address().port;
+    const token = (await (await fetch(url + "/api/session")).json()).controlToken;
+    const post = (requestId, extra = {}) => fetch(url + "/api/terminals", { method: "POST",
+      headers: { Origin: url, "Content-Type": "application/json", "X-Bridge-Token": token },
+      body: JSON.stringify({ requestId, agentType: "codex", cwd: f.cwd, channelId: "codex-a",
+        autoReceive: false, recover: false, deferOpen: true, ...extra }) });
+    assert.equal((await post("unsafe", { terminalHomeRoot: f.directory })).status, 400);
+    const first = await post("one");
+    assert.equal(first.status, 202);
+    const result = await first.json();
+    assert.doesNotMatch(JSON.stringify(result), /local-homes|terminalHomeRoot|app-data/);
+    const saved = await f.record(result.terminal.id);
+    assert.equal(saved.homeDirectory, path.join(parent, saved.id));
+    await writeFile(file, "{");
+    const invalid = await post("two");
+    assert.equal(invalid.status, 409);
+    assert.equal((await invalid.json()).error, "Check the new terminal directory and local CLI settings.");
+    await writeFile(file, JSON.stringify({ schemaVersion: 1, roots: {} }));
+    const second = await post("two");
+    assert.equal(second.status, 202);
+    const fresh = await f.record((await second.json()).terminal.id);
+    assert.equal(fresh.homeDirectory, path.join(f.deps.installationRoot, "homes", "terminals", fresh.id));
+    const replay = await post("one");
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).terminal.id, saved.id);
+    assert.deepEqual(await f.record(saved.id), saved);
+    assert.deepEqual(f.launches, []);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
 for (const agentType of ["codex", "claude", "antigravity"]) test(`a deferred ${agentType} window accepts a real targeted task without advertising readiness`, async t => {
   const f = await fixture(t);
+  const { parent, file } = await useLocalTerminalStorage(f);
   f.channels.push({ id: "agy-a", name: "Saved agy", agentType: "antigravity", host: "agy.example.invalid", model: "agy-fixture", protocol: "antigravity" });
   const input = { ...f.input, agentType, channelId: { codex: "codex-a", claude: "claude-a", antigravity: "agy-a" }[agentType],
     deferOpen: true, autoReceive: false, recover: false };
   const deps = { ...f.deps, registerAgent };
   const created = await createTerminal(f.root, input, deps);
+  const record = await f.record(created.terminal.id);
+  assert.equal(record.homeDirectory, path.join(parent, created.terminal.id));
+  assert.equal(record.installationRoot, f.deps.installationRoot);
+  assert.deepEqual(await fs.readdir(parent), []);
+  await writeFile(file, "{");
+  assert.equal((await createTerminal(f.root, input, deps)).duplicate, true);
+  await assert.rejects(createTerminal(f.root, { ...input, requestId: "new-after-invalid-setting" }, deps),
+    { code: "invalid_cli_configuration" });
+  assert.deepEqual(await f.record(created.terminal.id), record);
   const stateFile = path.join(f.root, f.input.project, "workflow-state.json");
   const initial = JSON.parse(await readFile(stateFile, "utf8"));
   assert.equal(initial.agents.length, 1);
@@ -2911,11 +3062,17 @@ for (const agentType of ["codex", "claude"]) for (const role of ["runner", "cli"
     const report = { project: f.task.project, taskId: f.task.id, expectedRevision: current.revision, status: "completed", summary: "Complete" };
     reused = true;
     await assert.rejects(updateTerminalTask(f.root, report, deps), { code: "terminal_execution_unconfirmed" });
+    await assert.rejects(saveTerminalTaskCheckpoint(f.root, { ...f.claim, expectedRevision: current.revision,
+      attempt: 1, summary: "Stale work" }, deps), { code: "terminal_execution_unconfirmed" });
+    await assert.rejects(receiveTerminalTaskInstructions(f.root, { ...f.claim, expectedRevision: current.revision,
+      expectedAttempt: 1, instructionIds: ["extra"] }, deps), { code: "terminal_execution_unconfirmed" });
+    await assert.rejects(acknowledgeTerminalMessage(f.root, { project: f.task.project, agentId: f.agent.agentId,
+      messageId: "mail" }, deps), { code: "terminal_execution_unconfirmed" });
     assert.deepEqual(await readFile(statePath), claimedBytes, "failed completion preserves checkpoint, claim and budget");
     reused = false;
     assert.equal((await updateTerminalTask(f.root, report, deps)).task.status, "completed");
     assert.equal((await getTask(f.root, f.task.project, f.task.id)).attempts, 1);
-    assert.equal(reads, 4);
+    assert.equal(reads, 7);
   });
 }
 
@@ -3095,6 +3252,43 @@ test("native claims reject mismatched identity and unconfirmed execution without
     await assert.rejects(claimTerminalTask(f.root, { ...f.claim, expectedAgentRevision: agent.revision }, deps), /does not match the native terminal/);
     assert.deepEqual(await readFile(statePath), registered);
   }
+});
+
+test("window lists distinguish a stopped native run from its outstanding claim without settling it", async t => {
+  const f = await nativeClaimFixture(t, "codex");
+  const deps = { ...f.deps, env: f.env, readProcessStartTimes: async () => [] };
+  const record = { ...f.running, lastHeartbeatAt: new Date((deps.now ?? Date.now)()).toISOString() };
+  await f.saveRecord(record);
+  const claim = await claimTerminalTask(f.root, f.claim, deps);
+  const state = path.join(f.root, f.input.project, "workflow-state.json");
+  const before = await readFile(state);
+  const row = async projection => (await listTerminals(f.root, f.input.project, deps,
+    { projection, terminalIds: [record.id] })).terminals[0];
+  assert.equal((await row("summary")).work.current.executionState, "running");
+  f.alive.delete(record.cliPid);
+  const uncertain = await row("summary");
+  assert.equal(uncertain.status, "unknown");
+  assert.equal(uncertain.work.current.executionState, "unknown");
+  f.alive.delete(record.runnerPid);
+  for (const projection of ["brief", "activity", "summary", "full"]) {
+    const stopped = await row(projection);
+    assert.equal(stopped.status, "exited", projection);
+    assert.equal(stopped.observation.code, "runner_exited");
+    assert.equal(stopped.revision, record.revision);
+    if (projection === "summary") {
+      assert.equal(stopped.work.current.taskId, claim.id);
+      assert.equal(stopped.work.current.status, "in_progress");
+      assert.equal(stopped.work.current.executionState, "interrupted");
+      assert.equal(stopped.work.current.attempt, 1);
+      assert.doesNotMatch(JSON.stringify(stopped.work), /runnerPid|workerPid|Preserve this claim/);
+    }
+  }
+  assert.equal((await f.record(record.id)).status, "running");
+  await f.saveRecord({ ...record, cliPid: record.cliPid + 1 });
+  assert.equal((await row("summary")).work.current.executionState, "unknown");
+  await f.saveRecord({ ...record, runId: randomUUID() });
+  assert.equal((await row("summary")).work.current, null);
+  assert.deepEqual(await readFile(state), before);
 });
 
 test("a verified native lease blocks takeover until both processes exit and preserves the checkpoint and budget", async (t) => {
@@ -4836,6 +5030,36 @@ test("a fresh Claude window uses an explicitly installed Bridge Stop add-on when
   } finally { await synthetic.finish(); }
 });
 
+test("a dedicated terminal root applies only to new windows and survives reopen with the same Codex session", async t => {
+  const f = await fixture(t), parent = path.join(f.directory, "private"), second = path.join(f.directory, "second");
+  await mkdir(parent); await mkdir(second);
+  const original = (await createTerminal(f.root, { ...f.input, deferOpen: true }, f.deps)).terminal;
+  const before = await f.record(original.id);
+  assert.equal(before.homeDirectory, path.join(f.deps.installationRoot, "homes", "terminals", original.id));
+  f.deps.baseEnv.CLI_LINK_TERMINAL_HOME_ROOT = parent;
+  const input = { ...f.input, requestId: "dedicated-home" };
+  const added = (await createTerminal(f.root, input, f.deps)).terminal;
+  const sessionId = randomUUID(), first = await startSynthetic(f, added, { sessionId, writeSession: true });
+  await first.finish();
+  const stopped = await f.record(added.id);
+  assert.equal(stopped.homeDirectory, path.join(parent, added.id));
+  assert.equal(stopped.installationRoot, before.installationRoot);
+  assert.equal(stopped.nativeSessionId, sessionId);
+  f.deps.baseEnv.CLI_LINK_TERMINAL_HOME_ROOT = second;
+  assert.equal((await createTerminal(f.root, input, f.deps)).duplicate, true);
+  await openTerminal(f.root, { project: input.project, terminalId: added.id, requestId: "reuse-directory",
+    expectedRevision: stopped.revision }, f.deps);
+  const next = await startSynthetic(f, added);
+  try {
+    const resumed = await f.record(added.id);
+    assert.equal(resumed.homeDirectory, stopped.homeDirectory);
+    assert.equal(resumed.nativeSessionId, sessionId);
+    assert.equal(next.invocations.length, 1);
+    assert.deepEqual(await f.record(original.id), before);
+    assert.deepEqual(await fs.readdir(second), []);
+  } finally { await next.finish(); }
+});
+
 test("an existing window keeps its recorded root, home and session after the default changes", async (t) => {
   const f = await fixture(t);
   const recordedRoot = f.deps.installationRoot;
@@ -4857,6 +5081,9 @@ test("an existing window keeps its recorded root, home and session after the def
   const userProfile = f.deps.baseEnv.USERPROFILE;
   f.deps.baseEnv = { USERPROFILE: userProfile };
   const newDefault = path.join(userProfile, ".agent-bridge", "cli");
+  const newHomeRoot = path.join(f.directory, "claude-home-root");
+  await mkdir(newHomeRoot);
+  f.deps.baseEnv.CLI_LINK_TERMINAL_HOME_ROOT = newHomeRoot;
   assert.notEqual(newDefault, recordedRoot);
   // An add-on offered only under the recorded root proves which root a resumed window uses.
   const script = path.join(recordedRoot, "addons", "claude-stop-hook", "hooks", "stop_early_end.py");
@@ -4887,6 +5114,7 @@ test("an existing window keeps its recorded root, home and session after the def
   const fresh = (await createTerminal(f.root, { ...f.input, requestId: "create-after-default-change" }, f.deps)).terminal;
   const freshRecord = await f.record(fresh.id);
   assert.equal(freshRecord.installationRoot, newDefault);
+  assert.equal(freshRecord.homeDirectory, path.join(newHomeRoot, fresh.id));
   assert.equal((await f.record(terminal.id)).installationRoot, recordedRoot);
   assert.doesNotMatch(JSON.stringify(freshRecord), /AI_Tools/);
 });
@@ -4923,4 +5151,32 @@ test("runOwnedTerminal forwards an explicit effort preference to prepareChannel 
     { effort: "xhigh", hasEffort: true },
     { effort: undefined, hasEffort: false },
   ]);
+});
+
+test("local auto-handoff is opt-in, bounded, revision-bound and cannot take over another owner", async t => {
+  const f = await fixture(t), input = { ...f.input, deferOpen: true, recover: false, autoReceive: false };
+  const { terminal } = await createTerminal(f.root, input, f.deps);
+  assert.deepEqual(terminal.handoffSettings, { enabled: false });
+  assert.equal(terminal.handoffOwner, "cli-link");
+  const configure = { project: input.project, terminalId: terminal.id, expectedRevision: terminal.revision, requestId: "change",
+    handoffSettings: { enabled: true, maxTurns: 111 } };
+  for (const handoffSettings of [null, [], {}, { enabled: 1 }, { enabled: true, onLimitError: "yes" },
+    { enabled: true, private: "x" }, ...[9, 501, 10.5, "111"].map(maxTurns => ({ enabled: true, maxTurns }))]) {
+    await assert.rejects(createTerminal(f.root, { ...input, handoffSettings }, f.deps), { code: "invalid_request" });
+    await assert.rejects(configureTerminal(f.root, { ...configure, handoffSettings }, f.deps), { code: "invalid_request" });
+  }
+  await assert.rejects(createTerminal(f.root, { ...input, agentType: "claude", handoffSettings: configure.handoffSettings }, f.deps),
+    { code: "invalid_request" });
+  const saved = await configureTerminal(f.root, configure, f.deps);
+  assert.deepEqual(saved.terminal.handoffSettings, { enabled: true, maxTurns: 111, onLimitError: true });
+  assert.equal((await configureTerminal(f.root, configure, f.deps)).duplicate, true);
+  await assert.rejects(configureTerminal(f.root, { ...configure, handoffSettings: { enabled: false } }, f.deps), { code: "request_conflict" });
+  await assert.rejects(configureTerminal(f.root, { ...configure, requestId: "stale" }, f.deps), { code: "revision_conflict" });
+  const opened = await openTerminal(f.root, { ...configure, expectedRevision: saved.terminal.revision, requestId: "launch" }, f.deps);
+  assert.equal(f.launches[0].nativeControlEnabled, true);
+  const row = await f.record(terminal.id);
+  row.handoffOwner = "codex-relay";
+  await writeFile(path.join(f.root, ".runtime", "terminals", input.project, terminal.id + ".json"), JSON.stringify(row));
+  await assert.rejects(configureTerminal(f.root, { ...configure, expectedRevision: opened.terminal.revision, requestId: "external" }, f.deps),
+    { code: "invalid_request" });
 });

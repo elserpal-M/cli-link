@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { spawn, execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { lstat, mkdir, open, readFile, readdir, realpath, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -9,13 +10,16 @@ import { acquireDirectoryLock, isProcessAlive, readLegacyRecoveryReservation } f
 import { readWindowsProcessStartTimes, processStartedAfter } from "./process-observation.mjs";
 export { readWindowsProcessStartTimes } from "./process-observation.mjs";
 import { atomicWrite } from "./atomic-file.mjs";
+import { windowRemovalFingerprint } from "./conversation-operation-schema.mjs";
 import { findExecutable } from "./process-runner.mjs";
 import { agyGoogleAccountId, listCliChannels, prepareCliChannel, hotReloadClaudeChannel, codexLiveChannel, claudeLiveChannel } from "./cli-channels.mjs";
 import { isCcsRouteChannelId } from "./ccs-recovery-route.mjs";
 import { isMagpieChannelId } from "./magpie-channels.mjs";
 import { resolveInstallationRoot } from "./cli-installation.mjs";
+import { newTerminalHome, terminalChannelPaths } from "./terminal-home.mjs";
 import { AGENT_REFRESH_INTERVAL_MS, backgroundHeartbeatInterval, claimTask, updateTask, getTask, registerAgent, heartbeatTerminalAgents, setAgentStatus, selectTasks, selectWorkflowMessages, messageMatchesSession, sendMessage, extractWindowUuid,
-  recordTaskWorker, resumeTerminalTaskRun, notifySessionRecovery, readWorkflowSnapshot, readWorkflowProjection, workflowFileVersion, withProjectLock, requiresTaskPreparation, automaticDeliveryAfter } from "./workflow.mjs";
+  saveTaskCheckpoint, receiveTaskInstructions, acknowledgeMessage,
+  recordTaskWorker, resumeTerminalTaskRun, matchesTerminalTaskAttempt, bindDeliveredHandoff, notifyCodexHandoff, notifyCodexLimit, notifySessionRecovery, readWorkflowSnapshot, readWorkflowProjection, workflowFileVersion, workflowVersionMatches, withProjectLock, requiresTaskPreparation, automaticDeliveryAfter } from "./workflow.mjs";
 import { activityFileName, activityLockPath, installTerminalHooks, readTerminalActivity, supportsRecovery, windowClaim, workflowReadFailureCode, trustCodexApprovalHooks, confirmResume } from "./terminal-activity.mjs";
 import { normalizeRetryableErrors } from "./recovery-errors.mjs";
 import { confirmSessionRecovery, readSessionHandoff, sessionRecoveryPrompt } from "./codex-session-recovery.mjs";
@@ -29,10 +33,10 @@ import { supportsNativeInbox, inboxTasks, inboxClaimPids, claimPidState, selectT
 import { desktopThreadId, inspectDesktopThread, readDesktopThread } from "./desktop-context.mjs";
 import { replayChannelConnection, readReplayCompatibilityRoute, channelOutboundRedaction } from "./desktop-diagnostics.mjs";
 import { codexQueueAvailable, queueCodexMessage } from "./codex-queue.mjs";
-import { readCodexRecoveryTurn, watchCodexRecovery, codexRecoveryReminder, classifyCodexFailure,
+import { readCodexRecoveryTurn, readCodexRolloutEnd, watchCodexRecovery, codexRecoveryReminder, classifyCodexFailure,
   resourceMismatchRecoveryEnabled, readCodexFailureOrigin, canObserveCodexFailureChannel } from "./codex-recovery.mjs";
 import { queueCodexRecoveryMessage, readCodexRecoveryReceipt, queueCodexInboxMessage, readCodexInboxReceipt } from "./codex-recovery-delivery.mjs";
-import { clearStaleNativeApproval } from "./terminal-activity.mjs";
+import { clearStaleNativeApproval, readHandoffActivity } from "./terminal-activity.mjs";
 import { listWorkerTerminalTasks, projectWorkerTerminals, workerTerminalId, workerActivityAt } from "./worker-terminals.mjs";
 import { readPanelState } from "./panel-state.mjs";
 import { preferenceFields, validateCliPreferences, cliPreferenceArgs, readNativePreferences, resolvedPreferences } from "./cli-preferences.mjs";
@@ -48,10 +52,19 @@ import { resolveTerminalWindowGroup, selectTerminalWindowGroup, isGroupedTermina
 import { defaultTerminalTitle, terminalDisplayTitle, usesNativeTerminalTitle } from "./terminal-titles.mjs";
 import { startTerminalTitleActivity } from "./terminal-title-activity.mjs";
 import { recordGuardIncident } from "./guard-incidents.mjs";
-import { prepareAntigravityTerminal, antigravityCommand, antigravityNativeToolEnv, antigravityWindowHome, inspectAntigravitySession, discoverAntigravitySession } from "./antigravity-terminal.mjs";
+import { prepareAntigravityTerminal, writeAntigravityBridge, antigravityCommand, antigravityNativeToolEnv, antigravityWindowHome, inspectAntigravitySession, discoverAntigravitySession } from "./antigravity-terminal.mjs";
 import { startAntigravityAcp } from "./antigravity-acp.mjs";
 import { neonTransport, neonClaudeSettings } from "./neon-transport.mjs";
-import { startCodexLiveControl, inspectCodexLiveTurn, interruptCodexLiveTurn, manualStopHeld } from "./codex-live-control.mjs";
+import { startCodexLiveControl, inspectCodexLiveTurn, interruptCodexLiveTurn, manualStopHeld,
+  controlledCodexRun, withCodexHandoffTarget, inspectCodexHandoffTurn, readCodexHandoffDelivery, withCodexLiveControl } from "./codex-live-control.mjs";
+import { inspectCodexSessionMetrics, normalizeHandoffSettings, projectHandoffSettings } from "./codex-session-metrics.mjs";
+import { assertWorkNotDeleted } from "./work-delete-plan.mjs";
+import { blockedHandoffForRun, findTaskHandoff, handoffBlocksRecovery, sourceHandoffReserved, terminalHandoffJournalRoot } from "./codex-handoff-recovery.mjs";
+import { localHandoffOwner, ownsLocalHandoff, terminalHandoffOwner } from "./codex-handoff-parity.mjs";
+import { codexHandoffConfiguration, codexHandoffReadiness, codexHandoffThreshold, evaluateCodexAutoHandoff, recheckHandoffClaim,
+  externalHandoffBinding, stableHandoffSource, projectTerminalAutoHandoffDiagnostics } from "./codex-auto-handoff.mjs";
+
+export { projectTerminalAutoHandoffDiagnostics };
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const runnerScript = path.resolve(directory, "../scripts/terminal-runner.mjs");
@@ -137,10 +150,19 @@ function processStartHistory(record) {
 
 // Discovery never needs requests, delivery bodies or the whole launch history.
 // Actual sends/recovery and controls keep using readRecord under their existing locks.
+function handoffView(record) {
+  return projectHandoffSettings({ ...record, handoffOwner: terminalHandoffOwner(record) });
+}
+
 function monitorRecord(record) {
   const view = Object.fromEntries(["id", "project", "agentType", "homeDirectory", "runId", "nativeSessionId",
     "revision", "selectedChannelId", "channelMode", "runnerPid", "cliPid", "status", "recover", "autoReceive",
     "lastError", "launchRequestedAt", "lastHeartbeatAt", "activityStoreId"].map(key => [key, record[key]]));
+  for (const key of ["kind", "cwd", "installationRoot", "terminalHomeRoot", "controlledNativeSessionIds", "nativeControlEnabled"])
+    if (record[key] !== undefined) view[key] = record[key];
+  if (record.nativeControl) view.nativeControl = { state: record.nativeControl.state, runId: record.nativeControl.runId };
+  Object.assign(view, handoffView(record));
+  view.handoffAttempt = record.handoffAttempt;
   view.recoverySettings = record.recoverySettings;
   if (record.manualStop) view.manualStop = record.manualStop;
   if (record.sessionRecovery) view.sessionRecovery = { state: record.sessionRecovery.state, previousRun: !!record.sessionRecovery.previousRun };
@@ -155,7 +177,7 @@ function activityRecord(record) {
     "nativeSessionId", "candidateSessionId", "previousNativeSessionIds", "runId", "autoReceive", "launchTaskId",
     "createdAt", "updatedAt", "lastUsedAt", "homeDirectory", "runnerPid", "cliPid", "lastError",
     "launchRequestedAt", "lastHeartbeatAt", "activityStoreId"].map(key => [key, record[key]])),
-    history: processStartHistory(record), desktopSources: linkedDesktopSources(record),
+    ...handoffView(record), history: processStartHistory(record), desktopSources: linkedDesktopSources(record),
     summaryState: { selectedChannelId: record.selectedChannelId, channelMode: record.channelMode,
       recover: record.recover === true, windowKey: record.windowKey, nativeTabIdentity: record.nativeTabIdentity,
       nativeControlEnabled: record.nativeControlEnabled,
@@ -264,10 +286,10 @@ export async function withWorkDeletionTerminals(root, project, operation, deps =
   });
 }
 
-async function save(root, record, deps, { revision = true } = {}) {
+async function save(root, record, deps, { revision = true, signal } = {}) {
   if (revision) record.revision++;
   record.updatedAt = now(deps);
-  await atomicWrite(path.join(location(root, record.project), `${record.id}.json`), JSON.stringify(record) + "\n");
+  await atomicWrite(path.join(location(root, record.project), `${record.id}.json`), JSON.stringify(record) + "\n", { signal });
 }
 
 async function reusedTerminalProcesses(record, roles, deps, replacedRuns = null) {
@@ -331,13 +353,30 @@ async function observation(record, deps, checkExitIdentity = true, replacedRuns 
   return { state: "unknown", code: "process_state_unconfirmed" };
 }
 
+async function taskTerminalRecord(root, task) {
+  try { return await readRecord(root, task.project, task.run.terminalId); }
+  catch (error) {
+    if (error.code === "terminal_not_found") return null;
+    throw error;
+  }
+}
+
+export async function terminalHasExternalHandoff(root, task, record) {
+  if (record === undefined) record = await taskTerminalRecord(root, task);
+  if (!record || ownsLocalHandoff(record)) return false;
+  const run = { agentId: record.agentId, agentType: record.agentType, terminalId: record.id, runId: record.runId };
+  if (matchesTerminalTaskAttempt(task, run)) return true;
+  return [record.taskResume, record.sessionRecovery].some(reservation =>
+    reservation?.claim?.id === task.id && reservation.claim.attempts === task.attempts
+    && matchesTerminalTaskAttempt(task, { ...run, runId: reservation.previousRun?.runId }));
+}
+
 export async function terminalTaskInTransition(root, task, deps = {}) {
   let record;
-  try { record = await readRecord(root, task.project, task.run.terminalId); }
-  catch (error) {
-    if (error.code === "terminal_not_found") return false;
-    return true;
-  }
+  try { record = await taskTerminalRecord(root, task); }
+  catch { return true; }
+  if (await handoffBlocksRecovery(root, task, deps.journalRoot, record)) return true;
+  if (!record) return false;
   if (record.runId !== task.run.runId && ![record.taskResume, record.sessionRecovery].some(reservation =>
     reservation?.previousRun?.runId === task.run.runId && reservation.claim?.id === task.id && reservation.claim.attempts === task.attempts)) return false;
   if (record.lastError === "termination_unconfirmed") return true;
@@ -414,6 +453,20 @@ const recentWindowOrder = (left, right) => timestampText(right.lastUsedAt).local
   || left.project.localeCompare(right.project) || left.id.localeCompare(right.id);
 const displayProjections = ["activity", "summary", "brief"];
 
+// A runner killed with its tab can never save an exit receipt. Use the same
+// live observation for all cards without rewriting the durable launch record.
+function displayStatus(record, observed) {
+  return ["starting", "running", "exited"].includes(record.status) ? observed.state : record.status;
+}
+
+function summaryExecutionState(record, observed, run) {
+  // A replacement worker can share the run ID during a handoff. Only use the
+  // window's observation for the exact process pair that claimed this task.
+  if (!run.runnerPid || !run.workerPid || record.runnerPid !== run.runnerPid || record.cliPid !== run.workerPid) return "unknown";
+  if (observed.state === "exited") return "interrupted";
+  return observed.state === "running" ? "running" : "unknown";
+}
+
 async function card(root, record, deps, readQueueAvailable = codexQueueAvailable, projection = "full") {
   // Global work placement and approvals need only registered identities and
   // current activity. Opening a client's cards still resolves its native files.
@@ -421,16 +474,16 @@ async function card(root, record, deps, readQueueAvailable = codexQueueAvailable
     const [observed, activity] = await Promise.all([
       (deps.observeDisplayTerminal ?? observation)(record, deps), (deps.readActivity ?? readTerminalActivity)({ ...record, root }),
     ]);
-    const base = { ...Object.fromEntries(["id", "project", "agentId", "agentType", "title", "revision", "status",
+    const base = { ...Object.fromEntries(["id", "project", "agentId", "agentType", "title", "revision",
       "nativeSessionId", "runId", "autoReceive", "launchTaskId", "createdAt", "updatedAt"].map(key => [key, record[key]])),
-      observation: observed, lastUsedAt: terminalUsedAt(record, activity) };
+      status: displayStatus(record, observed), observation: observed, lastUsedAt: terminalUsedAt(record, activity) };
     if (projection === "brief") return { ...base, nativeSessionId: base.nativeSessionId ?? null, runId: base.runId ?? null,
       autoReceive: base.autoReceive === true, launchTaskId: base.launchTaskId ?? null };
     base.activity = activity;
     base.desktopSources = linkedDesktopSources(record);
     if (projection === "activity") return base;
     const saved = record.summaryState;
-    return { ...base,
+    return { ...base, ...handoffView(record),
       activity: activity ? Object.fromEntries(["source", "phase", "event", "updatedAt", "failure"].map(key => [key, activity[key]])) : null,
       selectedChannelId: saved.selectedChannelId, channelMode: saved.channelMode, lastError: record.lastError,
       nativeWindow: projectTerminalWindow({ ...record, ...saved }, observed),
@@ -492,6 +545,7 @@ async function card(root, record, deps, readQueueAvailable = codexQueueAvailable
     preferenceSources: preferences.sources, reportedModel: preferences.reportedModel,
     startup: startupChoices(record.agentType, record.startup),
     settingsSource: Object.values(preferences.sources).some(source => source.startsWith("native_")) ? "native_preferences" : "panel",
+    ...handoffView(record),
     autoReceive: record.autoReceive === true, canAutoReceive: supportsNativeInbox(record.agentType) || record.agentType === "codex" && await readQueueAvailable(deps),
     channelDiagnostics: record.channelDiagnostics === true, canCaptureDiagnostics: supportsDiagnostics(record.agentType, record.selectedChannelId),
     canQueueDesktop: record.agentType === "codex" && observed.state === "running" && Boolean(record.nativeSessionId) && await readQueueAvailable(deps),
@@ -505,7 +559,7 @@ async function card(root, record, deps, readQueueAvailable = codexQueueAvailable
         .map(key => [key, record.compactionChange[key]])) : null,
     initialTask: record.initialTask?.runId === record.runId ? clone(record.initialTask) : null,
     fullAccess: record.fullAccess ?? null,
-    agentId: record.agentId, status: record.status,
+    agentId: record.agentId, status: displayStatus(record, observed),
     startupFailure: record.status === "error" && !["running", "starting"].includes(observed.state) &&
       ["executable_missing", "terminal_host_missing", "unsupported_approval_policy", "invalid_cli_configuration", "diagnostics_start_failed", "terminal_task_resume_changed"].includes(record.lastError) ? record.lastError : null,
     recordedModel: record.recordedModel, modelSource: record.modelSource,
@@ -576,14 +630,41 @@ export async function confirmSharedFallbackResume(root, identity, plan, deps = {
     } }));
 }
 
-function previousRequest(record, requestId, fingerprint) {
+function previousRequest(record, requestId, fingerprint, fingerprintForProject) {
   const previous = record.requests.find((entry) => entry.id === requestId);
+  // Only the persisted receipt can pin a pre-rename project. Project-neutral
+  // callers (including configure's recovery_configured) keep the normal hash.
+  if (fingerprintForProject && previous?.fingerprintProject !== undefined) {
+    const project = match(previous.fingerprintProject, PROJECT, "project");
+    fingerprint = fingerprintForProject(project);
+  }
   if (previous && previous.fingerprint !== fingerprint) fail("request_conflict", "This request ID was already used with different settings.");
   return previous;
 }
 
 function expectRevision(record, expectedRevision) {
   if (!Number.isInteger(expectedRevision) || record.revision !== expectedRevision) fail("revision_conflict", "This terminal changed. Refresh it before applying this action.");
+}
+
+function summaryWork(tasks, terminal, record) {
+  const claims = tasks.filter(task => task?.status === "in_progress" && task.run?.terminalId === terminal.id
+    && task.run.runId === terminal.runId);
+  const [current] = claims;
+  if (current && (claims.length !== 1 || !terminal.agentId || !terminal.runId || current.project !== terminal.project
+    || !Number.isSafeInteger(current.attempts) || current.attempts < 1 || !Number.isFinite(Date.parse(current.execution?.startedAt))
+    || !matchesTerminalTaskAttempt(current, { agentId: terminal.agentId, agentType: terminal.agentType,
+      terminalId: terminal.id, runId: terminal.runId }))) {
+    return { state: "unknown", code: "claim_inconsistent", current: null };
+  }
+  const related = tasks.filter(task => task?.project === terminal.project
+    && (task.assignedAgentId === terminal.agentId || task.targetAgentId === terminal.agentId));
+  const pending = related.filter(task => task.status === "pending" && task.targetAgentId === terminal.agentId);
+  const latest = related.filter(task => task.lastPacketId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  return { state: "observed", current: current ? { taskId: current.id, revision: current.revision,
+    attempt: current.attempts, status: current.status, replyToAgentId: current.replyToAgentId,
+    executionState: summaryExecutionState(record, terminal.observation, current.run) } : null,
+    pendingTasks: pending.length, pendingTaskIds: pending.slice(0, 20).map(task => task.id),
+    lastResult: latest ? { taskId: latest.id, packetId: latest.lastPacketId, revision: latest.revision, status: latest.status } : null };
 }
 
 export async function listTerminals(root, project, deps = {}, { client = "all", limit = null, sessionIds = null, terminalIds = null, projection = "full" } = {}) {
@@ -612,7 +693,9 @@ export async function listTerminals(root, project, deps = {}, { client = "all", 
     all = (await Promise.all(projects.map(name => records(root, name, read)))).flat();
   }
   if (client !== "all") all = all.filter(record => record.agentType === client);
-  if (sessionIds) all = all.filter(record => sessionIds.includes(record.nativeSessionId));
+  const selectedSessions = sessionIds && new Set(sessionIds.map(id => id.toLowerCase()));
+  const matchesSession = record => typeof record.nativeSessionId === "string" && selectedSessions.has(record.nativeSessionId.toLowerCase());
+  if (selectedSessions) all = all.filter(matchesSession);
   if (projection === "identity") {
     // Historical search needs the saved title/session, not current activity,
     // native settings, executable discovery or process liveness.
@@ -653,12 +736,20 @@ export async function listTerminals(root, project, deps = {}, { client = "all", 
     all = candidates.flatMap(entry => entry.record ? [entry.record] : []);
     workerTasks = candidates.flatMap(entry => entry.task ? [entry.task] : []);
   }
+  // Only recheck the selected rows of an exact display lookup. Recovery
+  // scans have their own fresh-read and control paths.
+  const exactDisplay = selectedSessions !== null && projection !== "recovery";
+  const changed = () => fail("terminal_binding_changed", "Window binding changed during lookup. Query the session again.");
+  const checkBinding = (selected, fresh) => {
+    if (!fresh || ["agentId", "agentType", "nativeSessionId", "runId", "runnerPid", "cliPid"].some(key => fresh[key] !== selected[key])) changed();
+  };
   if (selectBeforeRead) {
     all = (await Promise.all(all.map(async selected => {
       const record = await readRecord(root, selected.project, selected.id).catch(error => {
         if (error.code !== "terminal_not_found") throw error;
         return null;
       });
+      if (exactDisplay) checkBinding(selected, record);
       if (!record) return null;
       if (activities && (record.agentType !== selected.agentType || record.runId !== selected.runId || record.nativeSessionId !== selected.nativeSessionId
         || record.candidateSessionId !== selected.candidateSessionId || record.homeDirectory !== selected.homeDirectory
@@ -670,7 +761,7 @@ export async function listTerminals(root, project, deps = {}, { client = "all", 
     // A native session may change between discovery and its selected full read.
     // Never show the old session's recovery form for the new one.
     if (client !== "all") all = all.filter(record => record.agentType === client);
-    if (sessionIds) all = all.filter(record => sessionIds.includes(record.nativeSessionId));
+    if (selectedSessions) all = all.filter(matchesSession);
   }
   // A listing is one observation, not one PowerShell process per stale window.
   // Reuse it only here; actions still perform their own fresh identity checks.
@@ -706,22 +797,23 @@ export async function listTerminals(root, project, deps = {}, { client = "all", 
   const terminals = await Promise.all(all.map((record) => card(root, record, cardDeps, readQueueAvailable, projection)));
   if (projection === "summary") {
     // Read one metadata projection per selected project, never task histories.
+    const byWindow = new Map(all.map(record => [windowKey(record), record]));
     for (const name of new Set(terminals.map(terminal => terminal.project))) {
       const selected = terminals.filter(terminal => terminal.project === name);
-      const work = await readWorkflowProjection(root, name, state => Object.fromEntries(selected.map(terminal => {
-        const tasks = state.tasks.filter(task => task && (task.assignedAgentId === terminal.agentId || task.targetAgentId === terminal.agentId));
-        const current = tasks.find(task => task.status === "in_progress" && task.run?.terminalId === terminal.id && task.run?.runId === terminal.runId);
-        const latest = tasks.filter(task => task.lastPacketId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-        return [terminal.id, { state: "observed", current: current ? { taskId: current.id, revision: current.revision,
-          attempt: current.attempts, status: current.status, replyToAgentId: current.replyToAgentId } : null,
-          pendingTasks: tasks.filter(task => task.status === "pending" && task.targetAgentId === terminal.agentId).length,
-          pendingTaskIds: tasks.filter(task => task.status === "pending" && task.targetAgentId === terminal.agentId).slice(0, 20).map(task => task.id),
-          lastResult: latest ? { taskId: latest.id, packetId: latest.lastPacketId, revision: latest.revision, status: latest.status } : null }];
-      })), { metadataOnly: true }).catch(error => Object.fromEntries(selected.map(terminal => [terminal.id,
+      const work = await readWorkflowProjection(root, name, state => Object.fromEntries(selected.map(terminal =>
+        [terminal.id, summaryWork(state.tasks, terminal, byWindow.get(windowKey(terminal)))])),
+      { metadataOnly: true, readOnlySelection: true }).catch(error => Object.fromEntries(selected.map(terminal => [terminal.id,
         { state: "unknown", code: workflowReadFailureCode(error) }])));
       for (const terminal of selected) terminal.work = work[terminal.id];
     }
   }
+  if (exactDisplay) await Promise.all(all.map(async record => {
+    const fresh = await readActivityRecord(root, record.project, record.id).catch(error => {
+      if (error.code === "terminal_not_found") changed();
+      throw error;
+    });
+    checkBinding(record, fresh);
+  }));
   if (projection !== "recovery") terminals.push(...await projectWorkerTerminals(workerTasks, deps));
   if (selectedUses) for (const terminal of terminals) terminal.lastUsedAt = selectedUses.get(windowKey(terminal));
   terminals.sort(recentWindowOrder);
@@ -789,7 +881,7 @@ export async function readAntigravityTerminalModels(root, input, deps = {}) {
     fail("session_unavailable", "Open the saved Google account session first.");
   if (!["idle", "exited"].includes((await observation(record, deps)).state)) fail("terminal_busy", "The window is already open.");
   const prepared = await (deps.prepareChannel ?? prepareCliChannel)({ agentType: record.agentType, channelId: record.selectedChannelId,
-    homeDirectory: record.homeDirectory, installationRoot: record.installationRoot, baseEnv: deps.baseEnv ?? process.env });
+    ...terminalChannelPaths(record), baseEnv: deps.baseEnv ?? process.env });
   const home = antigravityWindowHome(record);
   const client = (deps.startAcp ?? startAntigravityAcp)({ executable: prepared.executable, cwd: record.cwd,
     geminiDir: path.join(home, ".gemini"), env: { ...prepared.env, USERPROFILE: home, HOME: home } });
@@ -802,7 +894,16 @@ export async function readAntigravityTerminalModels(root, input, deps = {}) {
   } finally { await client.close(); }
 }
 
+function windowHandoffSettings(record, value) {
+  if (value === undefined) return undefined;
+  const settings = normalizeHandoffSettings(value);
+  if (record.agentType !== "codex" || record.kind === "background" || settings.enabled && !ownsLocalHandoff(record))
+    fail("invalid_request", "Select a locally managed Codex window for auto-handoff.");
+  return settings;
+}
+
 export async function createTerminal(root, input, deps = {}) {
+  const handoffSettings = windowHandoffSettings(input, input.handoffSettings);
   match(input.requestId, REQUEST, "request ID");
   if (input.taskId !== undefined) match(input.taskId, AGENT, "task ID");
   // A caller that must reserve work to the window's agent before it exists chooses its ID.
@@ -821,7 +922,7 @@ export async function createTerminal(root, input, deps = {}) {
     ? { fullAccess: input.fullAccess } : {};
   const startup = startupChoices(input.agentType, input.startup, { ...preferences, ...legacyAccess });
   const fingerprintInput = { action: "create", agentType: input.agentType, channelId: input.channelId, channelMode: input.channelMode, title: input.title ?? null, cwd: input.cwd, model: input.model ?? null, autoReceive: autoReceive || undefined, recover: recover || undefined,
-    autoCompactTokens: autoCompactTokens ?? undefined, fullAccess: input.fullAccess, channelDiagnostics: channelDiagnostics || undefined,
+    handoffSettings, autoCompactTokens: autoCompactTokens ?? undefined, fullAccess: input.fullAccess, channelDiagnostics: channelDiagnostics || undefined,
     effort: input.effort, permissionMode: input.permissionMode, sandbox: input.sandbox, approvalPolicy: input.approvalPolicy,
     ...(input.deferOpen === true ? { deferOpen: true } : {}),
     ...(input.startup !== undefined ? { startup } : {}),
@@ -860,6 +961,7 @@ export async function createTerminal(root, input, deps = {}) {
       cwd: path.resolve(cwd), selectedChannelId: channel.id, selectedChannelProtocol: channel.protocol, model: text(input.model, "model override", 120, true),
       channelMode: mode,
       autoReceive,
+      ...(handoffSettings && { handoffSettings }),
       recover,
       recoverySettings: { settingsSource: "default" },
       autoCompactTokens,
@@ -868,14 +970,17 @@ export async function createTerminal(root, input, deps = {}) {
       ...preferences,
       ...legacyAccess,
       revision: 1, agentId: `terminal-${input.agentType}-${id}`, status: "created",
-      installationRoot: rootDirectory, homeDirectory: path.join(rootDirectory, "homes", "terminals", id),
+      installationRoot: rootDirectory, ...await newTerminalHome(rootDirectory, id, deps, root),
       recordedChannel: null, recordedModel: null, modelSource: null, nativeSessionId: null,
       nativeSessionSource: null, previousNativeSessionIds: [], candidateSessionId: null, runId: null, windowKey: null,
       runnerPid: null, cliPid: null, launcherPid: null, launchRequestedAt: null, lastHeartbeatAt: null,
       lastError: null, attentionReason: null, history: [], requests: [], createRequestId: input.requestId, createFingerprint: fingerprint,
       createdAt: at, updatedAt: at,
     };
-    if (input.taskId) await validateLaunchTask(root, record, input.taskId, deps, deps.nativeTaskAssignment);
+    if (input.taskId) {
+      const launch = await validateLaunchTask(root, record, input.taskId, deps, deps.nativeTaskAssignment);
+      if (record.agentType === "codex" && launch.replyToAgentId) record.createdByAgentId = launch.replyToAgentId;
+    }
     await save(root, record, deps, { revision: false });
     return { record, duplicate: false };
   });
@@ -926,10 +1031,11 @@ export async function adoptClaudeSession(root, input, deps = {}) {
     || !Array.isArray(input.sourceProcessIds) || !input.sourceProcessIds.length || input.sourceProcessIds.length > 8
     || input.sourceProcessIds.some(pid => !Number.isInteger(pid) || pid <= 0))
     fail("invalid_request", "Confirm the exact stopped session, its source version, and original CLI/launcher process IDs.");
-  const fingerprint = hash({ action: "adopt-session", ...input });
+  const fingerprintFor = project => hash({ action: "adopt-session", ...input, project });
+  const fingerprint = fingerprintFor(input.project);
   const saved = await withSessionLifecycle(root, () => locked(root, input.project, async () => {
     const record = await readRecord(root, input.project, input.terminalId);
-    const previous = previousRequest(record, input.requestId, fingerprint);
+    const previous = previousRequest(record, input.requestId, fingerprint, fingerprintFor);
     if (previous) return { record, duplicate: true };
     expectRevision(record, input.expectedRevision);
     if (record.agentType !== "claude" || record.status !== "created" || record.runId || record.nativeSessionId || record.launchTaskId)
@@ -975,6 +1081,7 @@ async function validateLaunchTask(root, record, taskId, deps, assignment = null)
   const samePath = (value) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
   if (typeof savedCwd !== "string" || samePath(savedCwd) !== samePath(record.cwd))
     fail("task_workspace_mismatch", "Open this task from its saved working directory.");
+  return task;
 }
 
 function launchTaskPrompt(record) {
@@ -1060,7 +1167,7 @@ async function taskResumeForLaunch(root, record, input, sourceSessionId, deps) {
     || record.taskResume && record.taskResume.sessionId !== record.nativeSessionId
     || !record.nativeSessionId || input.sessionId && input.sessionId !== sourceSessionId
     || input.taskId && input.taskId !== claim.id
-    || (await observeExecution(task, deps)).state !== "interrupted")
+    || (await observeExecution(task, deps)).state !== "interrupted" || await handoffBlocksRecovery(root, task, deps.journalRoot))
     fail("terminal_task_resume_changed", "The original task must be stopped and belong to this conversation before it can resume.");
   return { claim, previousRun: clone(task.run), sessionId: record.nativeSessionId };
 }
@@ -1098,26 +1205,43 @@ async function quietCodexTurn(record, deps, beforeRead) {
   const inbox = currentCodexInbox(record);
   if (Object.values(inbox.deliveries).includes("unconfirmed") || Object.values(inbox.receipts).some(row => row.state === "unconfirmed")
     || record.codexRecovery?.runId === record.runId && record.codexRecovery.lastAttempt?.state === "unconfirmed") return null;
-  const turn = await (deps.readCodexTurn ?? readCodexRecoveryTurn)(record, { ...deps, requireEmptyQueue: true }, beforeRead);
-  if (!turn || !UUID.test(turn.id) || !["completed", "failed", "interrupted"].includes(turn.status)
-    || !Number.isFinite(turn.completedAt)) return null;
+  const turn = await (deps.readCodexTurn ?? readCodexRecoveryTurn)(record, { ...deps, requireEmptyQueue: true, windowExit: true }, beforeRead);
+  const empty = turn?.status === "empty";
+  if (!turn || turn.threadStatus === "active" || !empty && (!UUID.test(turn.id)
+    || !["completed", "failed", "interrupted"].includes(turn.status))) return null;
+  // Keep the native queue proof, including on the locked pre-quit read. A
+  // matching end can supply missing milliseconds, never override a live turn.
+  const session = await ownedCodexHandoffSession(record);
+  const end = session && await readCodexRolloutEnd(session).catch(() => null);
+  if (!end && (session || empty)) return null;
+  if (end && (!empty && end.id !== turn.id || end.completedAt < turn.startedAt
+    || end.completedAt > (deps.now ?? Date.now)())) return null;
+  const stopped = end && end.status !== "completed";
+  const completedAt = end?.completedAt ?? turn.completedAt;
+  if (!Number.isFinite(completedAt)) return null;
   const activity = await (deps.readActivity ?? readTerminalActivity)(record);
   if (activity?.phase === "needs_input" || ["pending", "decided"].includes(activity?.approval?.state)
-    || activity?.compaction?.state === "started"
-    || (turn.completedAt + 999 < Date.parse(record.launchRequestedAt) && activity?.phase !== "idle")
-    || activity?.phase === "working" && Date.parse(activity.updatedAt) >= turn.completedAt) return null;
-  return turn.id;
+    || activity?.compaction?.state === "started" && !(stopped && Date.parse(activity.compaction.updatedAt) < completedAt)
+    || (completedAt + 999 < Date.parse(record.launchRequestedAt) && activity?.phase !== "idle")
+    || activity?.phase === "working" && !(Date.parse(activity.updatedAt) < completedAt)) return null;
+  return end?.id ?? turn.id;
 }
+
+// A controlled handoff already holds the per-window recovery lock and has a
+// durable journal. Never expose this path to ordinary panel close requests.
+const managedHandoff = Symbol("managedHandoff");
 
 export async function closeTerminalWindow(root, input, deps = {}) {
   for (const key of ["terminalId", "expectedRunId", "expectedSessionId"]) match(input[key], UUID, key);
   match(input.requestId, REQUEST, "request ID");
   const { project, terminalId, expectedRunId, expectedSessionId, expectedRevision, requestId } = input;
-  const fingerprint = hash(["quit_codex_window", project, terminalId, expectedRevision, expectedRunId, expectedSessionId]);
+  const fingerprintFor = name => hash(["quit_codex_window", name, terminalId, expectedRevision, expectedRunId, expectedSessionId]);
+  const fingerprint = fingerprintFor(project);
   const read = () => readRecord(root, project, terminalId);
-  const initial = await read(), previous = previousRequest(initial, requestId, fingerprint);
+  const initial = await read(), previous = previousRequest(initial, requestId, fingerprint, fingerprintFor);
   if (previous) return windowExitResult(initial, previous, true);
-  let releaseDelivery = await acquireDirectoryLock(path.join(location(root, project), `${terminalId}.recovery.lock`));
+  const managed = deps[managedHandoff];
+  let releaseDelivery = managed ? null : await acquireDirectoryLock(path.join(location(root, project), `${terminalId}.recovery.lock`));
   let releaseActivity, releaseProject;
   const afterInput = async () => {
     const activity = releaseActivity, projectLock = releaseProject;
@@ -1126,9 +1250,35 @@ export async function closeTerminalWindow(root, input, deps = {}) {
   };
   const afterCliExit = async () => { const unlock = releaseDelivery; releaseDelivery = null; await unlock?.(); };
   try {
-    const record = await read(), replay = previousRequest(record, requestId, fingerprint);
+    const record = await read(), replay = previousRequest(record, requestId, fingerprint, fingerprintFor);
     if (replay) return windowExitResult(record, replay, true);
     expectRevision(record, expectedRevision);
+    if (managed) {
+      const start = record.history.findLast(e => e.event === "cli_started" && e.runId === expectedRunId && e.cliPid === record.cliPid);
+      if (!controlledCodexRun(record) || !nativeTabStartingTitle(record) || handoffGeneration(record) !== managed.generation
+        || !Number.isFinite(Date.parse(start?.at)) || (deps.platform ?? process.platform) !== "win32") return false;
+      // The display process owns /quit. The runner closes its app server only
+      // after this TUI exits; never type into or terminate the server PID.
+      const command = nativeWindowFocusCommand(record, deps);
+      command.args.push("-QuitCodex", "-CliProcessId", String(record.nativeControl.tuiPid), "-CliRecordedAt", start.at);
+      const quit = deps.quitNativeCodex ?? (await import("./native-window-exit.mjs")).quitNativeCodex;
+      let authorized = false;
+      const sent = await quit(command, { afterInput, afterCliExit, beforeQuit: async () => {
+        if (authorized || deps.signal.aborted) return false;
+        releaseProject = await acquireDirectoryLock(path.join(location(root, project), ".lock"), { waitMs: 1500 });
+        releaseActivity = await acquireDirectoryLock(activityLockPath(record), { waitMs: 1500 });
+        const current = await read();
+        if (handoffGeneration(current) !== managed.generation || current.handoffAttempt?.state !== "reserved") return false;
+        const bound = managed.bound;
+        const proof = await inspectCodexHandoffTurn(current, { ...deps, limitStop: bound.limitStop });
+        const saved = await readHandoffActivity(current, deps);
+        authorized = proof.queueEmpty === true && proof.turn.id === bound.turnId && saved?.version === managed.activityVersion
+          && (await ownedCodexHandoffSession(current))?.version === bound.sessionVersion
+          && await workflowVersionMatches(root, project, managed.workVersion, 750) && !deps.signal.aborted;
+        return authorized;
+      } });
+      return authorized && sent.delivery === "sent";
+    }
     if (record.agentType !== "codex" || record.kind === "background" || record.nativeControlEnabled
       || !nativeTabStartingTitle(record) || (deps.platform ?? process.platform) !== "win32")
       fail("window_exit_unsupported", "Use /quit in the original CLI window.");
@@ -1263,7 +1413,7 @@ export async function openTerminal(root, input, deps = {}) {
         && (record.taskResume?.previousRun || record.sessionRecovery?.previousRun) && (deps.now ?? Date.now)() - Date.parse(record.launchRequestedAt) >= 30000) {
         const recovery = record.taskResume ?? record.sessionRecovery, task = await (deps.getTask ?? getTask)(root, record.project, recovery.claim.id);
         if (task.status !== "in_progress" || task.attempts !== recovery.claim.attempts || task.assignedAgentId !== record.agentId
-          || JSON.stringify(task.run) !== JSON.stringify(recovery.previousRun))
+          || JSON.stringify(task.run) !== JSON.stringify(recovery.previousRun) || await handoffBlocksRecovery(root, task, deps.journalRoot))
           fail(record.taskResume ? "terminal_task_resume_changed" : "codex_session_recovery_changed", "The original task changed before the pending launch could resume.");
         if (!record.taskResume) {
           await (deps.readSessionHandoff ?? readSessionHandoff)(root, record, deps);
@@ -1367,7 +1517,8 @@ export async function openTerminal(root, input, deps = {}) {
         if (observed.state !== "exited" || task.execution?.runtime !== "external"
           || pinned && (task.status !== "in_progress" || task.assignedAgentId !== record.agentId || task.attempts !== pinned.attempt
             || task.run?.terminalId !== record.id || task.run.runId !== pinned.runId)
-          || task.run?.runnerPid !== record.runnerPid || task.run?.workerPid !== record.cliPid)
+          || task.run?.runnerPid !== record.runnerPid || task.run?.workerPid !== record.cliPid
+          || await handoffBlocksRecovery(root, task, deps.journalRoot))
           fail("codex_session_recovery_changed", "The original native execution is not confirmed stopped.");
         resumedSession = { requestId: input.requestId, reason: "explicit_reopen", state: "starting",
           fromSessionId: record.nativeSessionId, ...(pinned ? { turnId: pinned.turnId } : {}), claim, previousRun: clone(task.run),
@@ -1421,8 +1572,20 @@ export async function openTerminal(root, input, deps = {}) {
       const strandedActivity = record.agentType === "codex" && observed.state === "exited" && !failedTaskHeld(record)
         && await readLegacyRecoveryReservation(activityLockPath(record), (deps.now ?? Date.now)());
       record.runId = randomUUID();
+      delete record.mcpChildId;
+      if (record.externalHandoffSessions && terminalHandoffOwner(record) === "codex-relay")
+        record.externalHandoffSessions[record.nativeSessionId.toLowerCase()] = record.runId;
       if (strandedActivity) record.activityStoreId = record.runId;
-      if (input.nativeControl !== undefined) record.nativeControlEnabled = input.nativeControl;
+      if (input.nativeControl !== undefined) {
+        record.nativeControlEnabled = input.nativeControl;
+        delete record.controlForHandoff;
+      } else if (record.handoffSettings?.enabled === true && ownsLocalHandoff(record)) {
+        if (!record.nativeControlEnabled) record.controlForHandoff = true;
+        record.nativeControlEnabled = true;
+      } else if (record.controlForHandoff) {
+        delete record.nativeControlEnabled;
+        delete record.controlForHandoff;
+      }
       delete record.nativeControl;
       record.nativeTabIdentity = { schemaVersion: 1, runId: record.runId };
       if (taskResume) record.taskResume = { ...taskResume, runId: record.runId };
@@ -1560,7 +1723,7 @@ export async function configureTerminal(root, input, deps = {}) {
   const fingerprint = hash({ action: "configure", terminalId: input.terminalId, expectedRevision: input.expectedRevision,
     title: input.title, channelId: input.channelId, channelMode: input.channelMode, model: input.model, applyToRunning: input.applyToRunning || undefined,
     autoReceive: input.autoReceive, recover: input.recover, channelDiagnostics: input.channelDiagnostics, expectedSessionVersion: input.expectedSessionVersion,
-    autoCompactTokens: input.autoCompactTokens, fullAccess: input.fullAccess,
+    handoffSettings: input.handoffSettings, autoCompactTokens: input.autoCompactTokens, fullAccess: input.fullAccess,
     effort: input.effort, permissionMode: input.permissionMode, sandbox: input.sandbox, approvalPolicy: input.approvalPolicy,
     ...(input.startup !== undefined ? { startup: input.startup } : {}),
     ...(input.windowGroup !== undefined ? { windowGroup: input.windowGroup } : {}) });
@@ -1574,6 +1737,17 @@ export async function configureTerminal(root, input, deps = {}) {
     const previous = previousRequest(record, input.requestId, fingerprint);
     if (previous) return { record, action: previous.action, duplicate: true };
     expectRevision(record, input.expectedRevision);
+    if (input.handoffSettings !== undefined) {
+      const settings = windowHandoffSettings(record, input.handoffSettings);
+      if (input.applyToRunning || input.windowGroup !== undefined) fail("invalid_request", "Save auto-handoff separately.");
+      record.handoffSettings = settings;
+      if (Object.keys(input).every(key => ["project", "terminalId", "requestId", "expectedRevision", "handoffSettings"].includes(key))) {
+        record.requests.push({ id: input.requestId, fingerprint, action: "configured", runId: record.runId });
+        record.history.push({ event: "handoff_configured", at: now(deps), runId: record.runId });
+        await save(root, record, deps);
+        return { record, action: "configured" };
+      }
+    }
     if (input.windowGroup !== undefined) {
       if (Object.keys(input).some(key => !["project", "terminalId", "requestId", "expectedRevision", "windowGroup"].includes(key)))
         fail("invalid_request", "Save the window group separately from other settings.");
@@ -1631,7 +1805,7 @@ export async function configureTerminal(root, input, deps = {}) {
       if (mode === SHARED_FALLBACK && !relayLive) fail("shared_fallback_requires_runner", "Reopen this window with the current runner first.");
       if (relayLive && isMagpieChannelId(selected.id)) fail("magpie_restart_required", "Magpie channels require reopening this window.");
       const channel = channelSnapshot(relayLive ? selected : await (deps.hotReloadChannel ?? hotReloadClaudeChannel)({
-        channelId: selected.id, homeDirectory: record.homeDirectory, installationRoot: record.installationRoot,
+        channelId: selected.id, ...terminalChannelPaths(record),
         baseEnv: deps.baseEnv ?? process.env,
       }));
       record.title = terminalDisplayTitle(record);
@@ -1763,10 +1937,11 @@ export async function configureTerminalRecovery(root, input, deps = {}, { receip
   match(input.expectedSessionId, UUID, "session ID");
   match(input.expectedRunId, UUID, "run ID");
   if (input.enabled !== undefined && typeof input.enabled !== "boolean") fail("invalid_request", "Invalid recovery choice.");
-  const fingerprint = hash({ action: "recovery", ...input });
+  const fingerprintFor = project => hash({ action: "recovery", ...input, project });
+  const fingerprint = fingerprintFor(input.project);
   const saved = await locked(root, input.project, async () => {
     const record = await readRecord(root, input.project, input.terminalId);
-    const previous = previousRequest(record, input.requestId, fingerprint);
+    const previous = previousRequest(record, input.requestId, fingerprint, fingerprintFor);
     if (previous) return { record, action: previous.action, duplicate: true };
     expectRevision(record, input.expectedRevision);
     if (record.nativeSessionId !== input.expectedSessionId || record.runId !== input.expectedRunId)
@@ -1871,7 +2046,8 @@ export async function readTerminalDesktopContext(root, input, deps = {}) {
       KELIVO_BRIDGE_AGENT_ID: record.agentId, KELIVO_BRIDGE_RUN_ID: record.runId };
     // The native Codex shell carries its run ID; the MCP child carries the full
     // identity. The explicit local helper can use either, never a different run.
-    if (Object.entries(expected).some(([key, value]) => (deps.requireIdentity || env[key] !== undefined) && env[key] !== value)
+    if (env.KELIVO_BRIDGE_CHILD_ID !== record.mcpChildId
+      || Object.entries(expected).some(([key, value]) => (deps.requireIdentity || env[key] !== undefined) && env[key] !== value)
       || (deps.requireIdentity || env.KELIVO_BRIDGE_ROOT !== undefined)
         && (!env.KELIVO_BRIDGE_ROOT || path.resolve(env.KELIVO_BRIDGE_ROOT) !== path.resolve(root)))
       fail("terminal_identity_unconfirmed", "Read the Desktop source linked to this CLI window's current run.");
@@ -2105,6 +2281,605 @@ function selectCodexInboxEvents(workflow, record, time, retained) {
   return [...work, ...selectMessageEvents({ messages, owned, agentId: record.agentId, tasks })];
 }
 
+function freshCodexInboxEvents(record, inbox, events, includeRetries) {
+  const pickup = record.reopenPickup;
+  const startupKey = pickup?.runId === record.runId && pickup.taskId ? `task:${pickup.taskId}:0` : null;
+  return events.filter(event => event.key !== startupKey
+    && (!inbox.deliveries[event.key] || inbox.deliveries[event.key] === "not_sent" && includeRetries));
+}
+
+// Successful enqueue is not proof of consumption. Reconcile on a private copy
+// using the same bounded pages for every client ID, without updating the sender.
+async function handoffDeliveries(record, request) {
+  const inbox = record.codexInbox;
+  const recovery = record.codexRecovery, last = recovery?.lastAttempt;
+  const pages = new Map();
+  const read = (method, params) => {
+    const key = JSON.stringify([method, params]);
+    if (!pages.has(key)) pages.set(key, request(method, params));
+    return pages.get(key);
+  };
+  const reader = { withMetadataClient: (_, work) => work(read) };
+  // Turning off recovery can leave an enqueued retry on disk indefinitely.
+  // A retry must have been consumed on a different turn from the failed one.
+  let checked = record;
+  if (recovery?.runId === record.runId && recovery.sessionId === record.nativeSessionId
+    && last?.state === "queued" && last.receiptProtocol === "native_client_id" && !last.receivedTurnId && !last.receivedItemId
+    && UUID.test(last.turnId ?? "") && UUID.test(last.clientUserMessageId ?? "")) {
+    const receipt = await readCodexRecoveryReceipt(record, last, reader);
+    if (receipt.state !== "received" || receipt.clientUserMessageId !== last.clientUserMessageId) return record;
+    checked = { ...record, codexRecovery: { ...recovery, lastAttempt: { ...last,
+      receivedTurnId: receipt.turnId, receivedItemId: receipt.itemId } } };
+  }
+  if (inbox?.sessionId !== record.nativeSessionId || !inbox.receipts) return checked;
+  const receipts = { ...inbox.receipts };
+  for (const [id, attempt] of Object.entries(receipts)) {
+    if (attempt?.state !== "queued" || attempt.receiptProtocol !== "native_client_id" || id !== attempt.clientUserMessageId) continue;
+    const receipt = await readCodexInboxReceipt(record, attempt, reader);
+    if (receipt.state !== "received" || receipt.clientUserMessageId !== id) return record;
+    receipts[id] = { ...attempt, state: "received", receivedTurnId: receipt.turnId, receivedItemId: receipt.itemId };
+  }
+  return { ...checked, codexInbox: { ...inbox, receipts } };
+}
+
+async function ownedCodexHandoffSession(record, readers) {
+  const session = await inspectCodexSession(record, record.nativeSessionId, { ...readers, includeTitles: false }).catch(() => null);
+  return session?.state === "saved" && session.version && typeof session.cwd === "string" && path.isAbsolute(session.cwd)
+    && typeof record.cwd === "string" && path.isAbsolute(record.cwd) && !path.relative(record.cwd, session.cwd) ? session : null;
+}
+
+async function readCodexHandoffMetrics(record, deps, observed) {
+  const session = observed ?? await ownedCodexHandoffSession(record);
+  if (!session) return { session, metrics: { reason: "session_unavailable" } };
+  const end = codexHandoffConfiguration(record).onLimitError && await readCodexRolloutEnd(session);
+  const limitStop = end?.limit && ["failed", "interrupted"].includes(end.status)
+    && end.completedAt >= Date.parse(record.launchRequestedAt) && end.completedAt <= (deps.now ?? Date.now)() ? end : null;
+  return { session, limitStop, metrics: await inspectCodexSessionMetrics(session, { stoppedTurnId: limitStop?.id }) };
+}
+
+async function currentHandoffWork(root, record, deps) {
+  const { project } = record;
+  const workflow = await readWorkflowProjection(root, project, ({ tasks, messages }, version) => ({ tasks, messages, version }),
+    { metadataOnly: true, readOnlySelection: true, waitMs: 750 }).catch(() => null);
+  if (!workflow?.version) return null;
+  workflow.tasks = await inboxTasks(root, workflow.tasks, record, deps);
+  const claim = await windowClaim(root, record, deps, workflow.tasks);
+  if (claim === undefined) return null;
+  const events = selectCodexInboxEvents(workflow, record, (deps.now ?? Date.now)());
+  const pendingEvents = freshCodexInboxEvents(record, currentCodexInbox(record), events, true);
+  return { project, claim, tasks: workflow.tasks, pendingEvents, version: workflow.version };
+}
+
+const handoffGeneration = row => hash([idleInboxGeneration(row), row.cwd, row.homeDirectory, row.installationRoot,
+  row.agentType, row.mcpChildId, row.selectedChannelId, row.channelMode, row.recordedChannel, row.channelSwitch,
+  row.recordedModel, row.fullAccess, row.autoCompactTokens, ...preferenceFields.map(key => row[key]),
+  row.status, row.history, row.requests, row.recover, row.channelDiagnostics,
+  row.nativeControl, row.nativeControlEnabled, row.codexRecovery, row.launchTaskId, row.reopenPickup,
+  terminalHandoffOwner(row), ownsLocalHandoff(row), // Missing is local. Null is unconfirmed.
+  row.handoffSettings, row.createdByAgentId, row.startup, row.activityStoreId, row.manualStop, row.taskResume, row.sessionRecovery, row.initialTask, row.compactionChange, row.autoReceive]);
+
+// Evidence reads (including hooks and process probes) can yield to a stop or
+// registry update without a revision change. Fence the registry and workflow
+// together in their normal lock order, releasing both before native work.
+async function handoffFence(root, { project, id }, generation, version, signal) {
+  return locked(root, project, async () => {
+    if (signal?.aborted) return false;
+    const current = await readRecord(root, project, id);
+    return handoffGeneration(current) === generation && !signal?.aborted
+      && await workflowVersionMatches(root, project, version, 750) && !signal?.aborted;
+  });
+}
+
+function sameHandoffSource(record, revision, runId, sessionId) {
+  if (record.runId !== runId || record.nativeSessionId !== sessionId) return false;
+  if (record.status === "running") return record.revision === revision;
+  const last = record.history?.at(-1);
+  return record.revision === revision + 1 && last?.event === "cli_exited" && last.runId === runId
+    && last.nativeSessionId === sessionId && normalCodexExit(record);
+}
+
+function appendedHandoffExit(record, source) {
+  const previous = source.record.history, history = record.history;
+  if (!Array.isArray(previous) || !Array.isArray(history) || history.length !== previous.length + 1
+    || !isDeepStrictEqual(history.slice(0, -1), previous)
+    || previous.some(entry => entry.event === "cli_exited" && entry.runId === record.runId)) return false;
+  const { at } = history.at(-1);
+  return typeof at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(at)
+    && Date.parse(at) >= Date.parse(source.activity.updatedAt);
+}
+
+async function inspectRecordedAutoHandoff(root, record, deps, readMetrics = () => readCodexHandoffMetrics(record, deps), commit = null) {
+  const { project, id: terminalId } = record;
+  const deny = reason => ({ eligible: false, reason });
+  const configuration = codexHandoffConfiguration(record);
+  if (configuration.eligible === false) return configuration;
+  const generation = handoffGeneration(record);
+  if (!controlledCodexRun(record) || !UUID.test(record.nativeControl.id ?? "") || record.nativeControl.pid !== record.cliPid)
+    return deny("native_unconfirmed");
+  const readActivity = deps.readActivity ?? readTerminalActivity;
+  const activity = await readActivity(record, deps);
+  const ready = codexHandoffReadiness(record, activity);
+  if (ready.eligible === false && !(configuration.onLimitError && ["not_idle", "work_waiting"].includes(ready.reason))) return ready;
+  if ((await observation(record, deps, false)).state !== "running") return deny("terminal_unavailable");
+  const { session, metrics, limitStop } = await readMetrics();
+  const readiness = codexHandoffReadiness(record, activity, limitStop);
+  if (readiness.eligible === false) return readiness;
+  if (!session) return deny("metrics_unconfirmed");
+  const threshold = codexHandoffThreshold(record, metrics, limitStop);
+  if (threshold.eligible === false) return threshold;
+
+  const work = await currentHandoffWork(root, record, deps);
+  if (!work) return deny("claim_unconfirmed");
+  if (work.pendingEvents.length) return deny("queue_pending");
+  // Policy resolution can yield to new user input. Sample the native queue
+  // and last completed turn after that I/O, then bind the proof to this turn.
+  const resolveLaunch = commit && await commit();
+  let proof;
+  try {
+    proof = await (deps.withLiveControl ?? withCodexLiveControl)(record, async request => {
+      // A live readback can inform discovery. A switch requires the receipt
+      // already saved in the registry, even if a newer acknowledgement exists.
+      const checked = commit ? record : await handoffDeliveries(record, request);
+      const native = await inspectCodexHandoffTurn(record, { limitStop, withLiveControl: (_, read) => read(request) });
+      return { checked, native };
+    }, deps);
+  } catch { return deny("native_unconfirmed"); }
+  const candidate = evaluateCodexAutoHandoff(proof.checked, { activity, metrics, limitStop, native: proof.native, work });
+  if (!candidate.eligible) return candidate;
+  const launch = resolveLaunch?.(proof.native);
+  if (launch?.eligible === false) return launch;
+
+  // Inbox, hook and recovery updates can be persisted without a revision bump.
+  const latest = await readRecord(root, project, terminalId);
+  if (handoffGeneration(latest) !== generation || codexHandoffReadiness(latest, activity, limitStop).eligible === false
+    || (await observation(latest, deps, false)).state !== "running"
+    || hash(await readActivity(latest, deps)) !== hash(activity) || (await ownedCodexHandoffSession(latest))?.version !== session.version
+    || !commit && !await handoffFence(root, latest, generation, work.version, deps.signal).catch(() => false)) return deny("observation_changed");
+  if (commit) {
+    // Kept inside the locked runner. No workflow or native configuration
+    // reaches a discovery result, public projection or persisted receipt.
+    // evaluateCodexAutoHandoff above rejected every unresolved delivery
+    // in the on-disk record. No in-memory reconciliation ran in this path.
+    return { ...launch, record, work, session, activity, native: proof.native,
+      unconfirmedMessages: 0, receiptsPersisted: proof.checked === record };
+  }
+  // Discovery may have reconciled a queue receipt in memory. Only that exact
+  // generation, including the persisted receipt, may pass the locked checks.
+  return { ...candidate, evidence: { ...candidate.evidence, sessionVersion: session.version,
+    terminalGeneration: handoffGeneration(proof.checked) }, metrics };
+}
+
+// The panel and coordinator can have different hosts. Serialize their handoffs
+// in the registry, independently of inbox delivery and the runner's exit path.
+// Never hold the project lock while waiting for native operations.
+async function withTerminalHandoffLock(root, { project, terminalId }, work, waitMs = 1000) {
+  const folder = location(root, project);
+  const id = match(terminalId, UUID, "terminal ID").toLowerCase();
+  let release;
+  try {
+    release = await acquireDirectoryLock(path.join(folder, id + ".handoff.lock"),
+      { waitMs, retryReleaseWithinWait: true });
+  } catch {
+    fail("lock_unavailable", "Cannot reserve this window for handoff.");
+  }
+  try { return await work(); }
+  finally {
+    // The lock implementation retries failed detaches. Keep a committed
+    // receipt (or the original operation error) authoritative on release.
+    await release().catch(() => {});
+  }
+}
+
+// Only a write performed during the host's callback can establish success.
+// A host can drop the promise, report its own result or fail after publication.
+async function saveUnderSourceLock(deps, source, write) {
+  const expired = new AbortController();
+  const signal = deps.signal ? AbortSignal.any([expired.signal, deps.signal]) : expired.signal;
+  const lost = new TerminalServiceError("lock_unconfirmed", "The handoff source lock was not confirmed.");
+  let pending;
+  try {
+    await deps.withSourceLock(source, proof => {
+      if (expired.signal.aborted) return null;
+      if (!pending) {
+        const released = proof?.externalReleased === true && proof.sessionId === source.sessionId && proof.runId === source.runId;
+        pending = write(released, signal);
+        pending.catch(() => {}); // The host may ignore it. Re-throw below.
+      }
+      return pending;
+    });
+  } catch (error) {
+    if (!pending) throw error;
+  } finally { expired.abort(lost); }
+  if (!pending) throw lost;
+  return pending;
+}
+
+// Host-only ownership reservation. Nothing here starts or contacts a provider.
+// The host must use the same source lock as runTerminalAutoHandoff and keep
+// the external provider stopped during a transfer back to local control.
+export async function configureTerminalHandoffOwner(root, input, deps = {}) {
+  const { project, terminalId, expectedRevision, expectedRunId: runId, expectedSessionId: sessionId,
+    requestId, handoffOwner, expectedClaim } = input;
+  match(project, PROJECT, "project"); match(terminalId, UUID, "terminal ID");
+  match(runId, UUID, "run ID"); match(sessionId, UUID, "session ID"); match(requestId, REQUEST, "request ID");
+  if (!["codex-relay", "cli-link"].includes(handoffOwner) || expectedClaim !== null
+    && (typeof expectedClaim?.id !== "string" || !AGENT.test(expectedClaim.id)
+      || !Number.isSafeInteger(expectedClaim.attempts) || expectedClaim.attempts < 1))
+    fail("invalid_request", "Select a handoff owner and the current claim or no claim.");
+  const claim = expectedClaim && { id: expectedClaim.id, attempts: expectedClaim.attempts };
+  const action = "handoff_owner_configured";
+  const fingerprint = hash([action, terminalId, expectedRevision, runId, sessionId, handoffOwner, claim]);
+  const changed = () => fail("handoff_review_required", "Review the original conversation and task before changing handoff ownership.");
+  const receipt = duplicate => ({ action, requestId, duplicate, terminalId, runId, sessionId, handoffOwner });
+  const check = record => {
+    if (previousRequest(record, requestId, fingerprint)) return true;
+    expectRevision(record, expectedRevision);
+    if (record.runId !== runId || record.nativeSessionId !== sessionId || !stableHandoffSource(record)
+      || compactionReloadPending(record) || !localHandoffOwner(record.handoffOwner)
+      || terminalHandoffOwner(record) === null || record.requests.some(row => row.id === "auto-handoff-" + sessionId.toLowerCase())
+      || deps.signal?.aborted) changed();
+    return false;
+  };
+  const original = await readRecord(root, project, terminalId);
+  if (check(original)) return receipt(true);
+  if (typeof deps.withSourceLock !== "function" || deps.journalRoot !== undefined && deps.journalRoot !== "managed")
+    fail("lock_unavailable", "Handoff ownership requires the managed source lock.");
+  const source = Object.freeze({ project, terminalId, terminalRevision: expectedRevision, runId, sessionId, handoffOwner });
+  const write = (released, signal) => locked(root, project, async () => {
+    if (deps.signal?.aborted) changed();
+    signal.throwIfAborted();
+    const record = await readRecord(root, project, terminalId);
+    if (check(record)) return receipt(true);
+    if (handoffGeneration(record) !== handoffGeneration(original) || !await ownedCodexHandoffSession(record)
+      || await sourceHandoffReserved(root, record)) changed();
+    const key = sessionId.toLowerCase();
+    if (handoffOwner === "codex-relay") {
+      (record.externalHandoffSessions ??= {})[key] = runId;
+    } else {
+      if (claim || !released || !Object.hasOwn(record.externalHandoffSessions ?? {}, key)) changed();
+      delete record.externalHandoffSessions[key];
+      if (!Object.keys(record.externalHandoffSessions).length) delete record.externalHandoffSessions;
+    }
+    return withProjectLock(root, project, async state => {
+      if (await blockedHandoffForRun(root, original, state.tasks)) changed();
+      const active = state.tasks.filter(task => task.status === "in_progress"
+        && (task.run?.terminalId === terminalId || task.assignedAgentId === record.agentId));
+      if (claim) {
+        if (active.length !== 1 || active[0].id !== claim.id || active[0].attempts !== claim.attempts
+          || !externalHandoffBinding(record, active[0], state.tasks) || await findTaskHandoff(root, active[0])) changed();
+      } else if (active.length) changed();
+      if (deps.signal?.aborted) changed();
+      record.requests.push({ id: requestId, fingerprint, action, runId });
+      record.history.push({ event: action, at: now(deps), runId, nativeSessionId: sessionId, handoffOwner });
+      try { await save(root, record, deps, { signal }); }
+      catch (error) {
+        if (deps.signal?.aborted) changed();
+        signal.throwIfAborted();
+        throw error;
+      }
+      return receipt(false);
+    }, { readOnly: true, waitMs: 750 });
+  });
+  return withTerminalHandoffLock(root, source, () => {
+    if (deps.signal?.aborted) changed();
+    return saveUnderSourceLock(deps, source, write);
+  });
+}
+
+// Read-only candidate discovery. The runner must separately verify permissions
+// and recheck the reservation under its locks before changing a session.
+export async function inspectTerminalAutoHandoff(root, { project, terminalId }, deps = {}) {
+  return inspectRecordedAutoHandoff(root, await readRecord(root, project, terminalId), deps);
+}
+
+// The same window owns both runs. Never accept a path, channel or agent
+// from the launcher, receipt, or readback request.
+function handoffTargetRecord(record, target) {
+  if (record.id !== target.terminalId || !Number.isSafeInteger(target.pid) || target.pid < 1
+    || target.sessionId === record.nativeSessionId || target.controlId === record.nativeControl?.id)
+    fail("native_control_changed", "The handoff target changed.");
+  return Object.freeze({ id: record.id, project: record.project, agentId: record.agentId, agentType: "codex",
+    cwd: record.cwd, homeDirectory: record.homeDirectory, nativeSessionId: target.sessionId, runId: target.runId,
+    cliPid: target.pid, nativeControlEnabled: true,
+    nativeControl: Object.freeze({ state: "ready", id: target.controlId, runId: target.runId, pid: target.pid }) });
+}
+
+// Internal runner only. There is no implicit listener, live transport, host
+// lock or launch adapter. The coordinator must pin the source across the
+// transition and the launcher must use the exact resolved launch identity.
+export async function runTerminalAutoHandoff(root, input, deps = {}) {
+  const blocked = reason => ({ status: "blocked", stage: "prepare", reason, retryable: false });
+  if (Object.getOwnPropertyDescriptor(input ?? {}, "enabled")?.value !== true) return blocked("handoff_disabled");
+  if (deps.signal?.aborted) return blocked("handoff_cancelled");
+  const { candidate, initialPrompt, title } = input;
+  const expected = { ...candidate?.evidence }, metrics = { ...candidate?.metrics };
+  if (candidate?.eligible !== true || typeof expected.project !== "string" || !PROJECT.test(expected.project)
+    || typeof expected.terminalId !== "string" || !UUID.test(expected.terminalId)
+    || candidate.request?.project !== expected.project || candidate.request.terminalId !== expected.terminalId
+    || candidate.request.expectedRevision !== expected.terminalRevision
+    || candidate.request.requestId !== `auto-handoff-${expected.sessionId}`
+    || (expected.claimId === null ? candidate.request.expectedClaim !== null
+      : candidate.request.expectedClaim?.id !== expected.claimId || candidate.request.expectedClaim?.attempts !== expected.claimAttempt))
+    return blocked("invalid_handoff_plan");
+  if (![deps.withSourceLock, deps.withLiveControl, deps.observeHandoffLaunch].every(fn => typeof fn === "function"))
+    return blocked("lock_unavailable");
+  if (typeof deps.observeHandoffTarget !== "function") return blocked("target_observation_unavailable");
+  if (deps.submitInitialPrompt === "managed" && (deps.readbackTargetSession !== "managed" || deps.journalRoot !== "managed"
+    || deps.prepareReceipt !== undefined || deps.recordReceipt !== undefined))
+    return blocked("invalid_handoff_plan");
+  const journalRoot = deps.journalRoot === "managed" ? terminalHandoffJournalRoot(root, expected.terminalId) : deps.journalRoot;
+  if (typeof journalRoot !== "string" || !path.isAbsolute(journalRoot)) return blocked("journal_unavailable");
+  const { runCodexHandoffPipeline } = await import("./codex-handoff-pipeline.mjs");
+  const { resolveHandoffParity, targetSettingsMatch } = await import("./codex-handoff-preferences.mjs");
+  const { createHandoffReceipts, handoffTaskPrompt } = await import("./codex-handoff-receipts.mjs");
+  // Never mix one half of an injected store with a different local store.
+  const receipts = deps.prepareReceipt === undefined && deps.recordReceipt === undefined
+    ? createHandoffReceipts(journalRoot) : {};
+  const managedSend = deps.submitInitialPrompt === "managed";
+  let released = false, exit;
+  const readLockedSource = async bound => {
+    const record = await readRecord(root, bound.project, bound.terminalId);
+    if (released || deps.signal?.aborted) return { eligible: false, reason: "lock_unconfirmed" };
+    if (record.runId !== bound.runId || record.nativeSessionId !== bound.sessionId || record.revision !== bound.terminalRevision
+      || record.agentId !== bound.agentId || record.nativeControl?.id !== bound.controlId
+      || record.runnerPid !== bound.runnerPid || record.cliPid !== bound.workerPid
+      || handoffGeneration(record) !== bound.terminalGeneration)
+      return { eligible: false, reason: "identity_changed" };
+    const now = deps.now ?? Date.now;
+    // Reopen the saved session each time. The executor checks the file's
+    // actual turn count under lock and pins its version across reservations.
+    const readMetrics = async () => {
+      const session = await ownedCodexHandoffSession(record);
+      const limitStop = bound.limitStop && session ? await readCodexRolloutEnd(session) : undefined;
+      if (!isDeepStrictEqual(limitStop, bound.limitStop)) return {};
+      return { session, metrics, limitStop };
+    };
+    const source = await inspectRecordedAutoHandoff(root, record, deps, readMetrics, async () => {
+      const observationStartedAt = now();
+      const proof = await deps.observeHandoffLaunch(bound, observationStartedAt);
+      return native => ({ ...resolveHandoffParity(record, { ...proof, native, limitStop: bound.limitStop, observationStartedAt, now: now() }),
+        firstTurn: proof?.firstTurn });
+    });
+    if (managedSend && source.record) {
+      const pids = [record.runnerPid, record.cliPid, record.nativeControl.tuiPid];
+      if (new Set(pids).size !== 3 || !pids.every(pid => Number.isSafeInteger(pid) && pid > 0))
+        return { eligible: false, reason: "native_unconfirmed" };
+      const saved = await readHandoffActivity(record, deps);
+      if (!saved || !isDeepStrictEqual(saved.activity, source.activity)) return { eligible: false, reason: "activity_changed" };
+      source.activityVersion = saved.version;
+      if (deps[managedHandoff]) Object.assign(deps[managedHandoff], { activityVersion: saved.version, workVersion: source.work.version });
+    }
+    if (source.record && !await handoffFence(root, record, bound.terminalGeneration, source.work.version, deps.signal))
+      return { eligible: false, reason: "observation_changed" };
+    return source;
+  };
+  // The runner closes its controller without bumping the revision, then
+  // appends one normal cli_exited event. A host's stop response alone is
+  // insufficient, and the old process must be gone before starting a peer.
+  const verifyManagedExit = async (bound, source, latest) => {
+    const { turnId, sessionVersion } = bound;
+    if (latest.status !== "exited" || latest.nativeControl?.state !== "closed") return false;
+    if (!exit) {
+      const alive = deps.isAlive ?? isProcessAlive;
+      for (const pid of [latest.runnerPid, latest.cliPid, latest.nativeControl.tuiPid]) {
+        if (!Number.isSafeInteger(pid) || pid <= 0 || await alive(pid) !== false) return false;
+      }
+    } else if (handoffGeneration(latest) !== exit.generation) return false;
+    const saved = await readHandoffActivity(latest, deps);
+    if (!saved || (await ownedCodexHandoffSession(latest))?.version !== sessionVersion) return false;
+    if (exit) return saved.version === exit.activityVersion;
+    // A final hook may replace Stop. An intervening Interrupt, user action
+    // or pending approval must never disappear behind a later SessionEnd.
+    if (saved.version !== source.activityVersion && !(saved.previous === source.activityVersion
+      && saved.activity.event === "SessionEnd" && saved.activity.phase === "exited"
+      && (saved.activity.nativeEventId === source.activity.nativeEventId || saved.activity.nativeEventId === turnId)
+      && saved.activity.updatedAt >= source.activity.updatedAt)) return false;
+    exit = { generation: handoffGeneration(latest), activityVersion: saved.version };
+    if (deps[managedHandoff]) deps[managedHandoff].exit = { record: latest, ...exit };
+    return true;
+  };
+  let verifiedTarget;
+  const inspectHandoffTarget = async ({ target, record, stage, sourceEffective, launchIdentity, signal, dispatch }) => {
+    const next = handoffTargetRecord(record, target);
+    const now = deps.now ?? Date.now;
+    let observedAfter;
+    const observe = stage === "submit" ? request => {
+      observedAfter = now();
+      return deps.observeHandoffTarget({ target, request, signal });
+    } : undefined;
+    return withCodexHandoffTarget(next, { withLiveControl: deps.withLiveControl, observe, signal }, (proof, queue) => {
+      if (observe && !targetSettingsMatch(next, proof, { sourceEffective, launchIdentity, observedAfter, now: now() })) return false;
+      if (observe) verifiedTarget = next;
+      return dispatch ? dispatch(queue) : true;
+    });
+  };
+  const readbackTargetSession = deps.readbackTargetSession === "managed"
+    ? ({ signal }) => readCodexHandoffDelivery(verifiedTarget, { withLiveControl: deps.withLiveControl, signal })
+    : deps.readbackTargetSession;
+  const confirmSource = async (bound, source, signal = deps.signal) => {
+    const { project, terminalId, terminalRevision, runId, sessionId } = bound;
+    const work = await currentHandoffWork(root, source.record, deps);
+    if (signal?.aborted || !work || work.pendingEvents.length
+      || !recheckHandoffClaim(bound, source.record, work, source.native.turn).eligible) return false;
+    const registered = await readRecord(root, project, terminalId);
+    // A local launch rotates the registry run. Only the previously verified
+    // exit snapshot and this exact new generation may span that rotation.
+    const host = deps[managedHandoff];
+    const latest = host?.target ? host.exit.record : registered;
+    if (host?.target) {
+      const activity = await (deps.readActivity ?? readTerminalActivity)(registered, deps);
+      if (activity && (activity.runId !== registered.runId || activity.sessionId !== registered.nativeSessionId
+        || activity.phase !== "idle" || activity.approval || activity.compaction?.state === "started")) return false;
+    }
+    if (host?.target && (handoffGeneration(registered) !== host.target.generation
+      || registered.handoffAttempt?.state !== "starting" || !controlledCodexRun(registered)
+      || (await observation(registered, deps, false)).state !== "running")) return false;
+    // Compare the saved settings and inbox across a possible single clean
+    // exit. The exit is the only permitted change to the terminal revision.
+    if (!sameHandoffSource(latest, terminalRevision, runId, sessionId) || manualStopHeld(latest)) return false;
+    const original = { ...latest };
+    if (latest.status === "exited") {
+      if (!appendedHandoffExit(latest, source)) return false;
+      Object.assign(original, { revision: terminalRevision, history: source.record.history, status: "running" });
+      if (managedSend) original.nativeControl = { ...latest.nativeControl, state: "ready" };
+    }
+    if (handoffGeneration(original) !== bound.terminalGeneration) return false;
+    const generation = handoffGeneration(latest);
+    if (managedSend) {
+      if (!await verifyManagedExit(bound, source, latest)) return false;
+    } else if (!isDeepStrictEqual(await (deps.readActivity ?? readTerminalActivity)(latest, deps), source.activity)) return false;
+    return handoffFence(root, registered, host?.target?.generation ?? generation, work.version, signal);
+  };
+  // Keep the executor's lock lifetime equal to the native host's. In
+  // particular, do not extend it by awaiting a callback the host abandoned.
+  const withSourceLock = async (bound, run) => {
+    let observation;
+    try {
+      await deps.withSourceLock(bound, () => {
+        if (released) return blocked("lock_unconfirmed");
+        return observation ??= readLockedSource(bound).then(current => released ? blocked("lock_unconfirmed") : run(current))
+          .catch(() => blocked("observation_unconfirmed"));
+      });
+    } finally { released = true; }
+  };
+  try {
+    return await withTerminalHandoffLock(root, expected, () => runCodexHandoffPipeline({
+      ...deps, ...receipts, journalRoot, readLockedSource, inspectHandoffTarget, withSourceLock, readbackTargetSession,
+      confirmSourceExit: confirmSource, confirmHandoffDispatch: confirmSource,
+    }, { enabled: true, expected, metrics, initialPrompt: initialPrompt === undefined ? handoffTaskPrompt(expected) : initialPrompt, title }),
+    // A competing executor can be finishing its durable writes on a slow
+    // filesystem. Wait briefly to read its receipt; never enter a busy host.
+    4000);
+  } catch (error) {
+    if (error.code === "lock_unavailable") return blocked(error.code);
+    throw error;
+  }
+}
+
+// This is a host-only readback, never a side effect of get_handoff. Start
+// with a task, not caller-supplied target IDs or a cached discovery plan.
+export async function reviewTerminalTaskHandoff(root, input = {}, deps = {}) {
+  const { project, taskId, initialPrompt, sourceSnapshot, terminalId, expectedRevision, expectedRunId,
+    expectedSessionId, expectedTurnId, expectedTaskRevision, expectedAttempt } = input;
+  const { handoffOwner, codexRelayFetch, signal, journalRoot } = deps;
+  const blocked = reason => ({ status: "blocked", stage: "review", reason, retryable: false });
+  if (signal?.aborted) return blocked("receipt_unconfirmed");
+  if (typeof project !== "string" || !PROJECT.test(project) || typeof taskId !== "string" || !AGENT.test(taskId))
+    return blocked("invalid_handoff_plan");
+  const { reviewCodexHandoff } = await import("./codex-handoff-pipeline.mjs");
+  const lookup = async () => {
+    const work = await readWorkflowProjection(root, project, state => {
+      assertWorkNotDeleted(state, "taskIds", [taskId]);
+      const rows = state.tasks.filter(item => item?.id === taskId);
+      const [current] = rows;
+      if (rows.length !== 1 || current.project !== project || current.status !== "in_progress" || !current.run?.terminalId
+        || current.needsInput || current.instructions?.some(row => row?.status === "queued")
+        || state.tasks.some(other => other !== current && other?.status === "in_progress"
+          && other.run?.terminalId === current.run.terminalId && other.run.runId === current.run.runId)) return null;
+      return { task: current, tasks: state.tasks };
+    }, { metadataOnly: true, readOnlySelection: true, waitMs: 750 });
+    if (!work) return null;
+    const { task, tasks } = work;
+    const saved = await findTaskHandoff(root, task, journalRoot);
+    // An external handoff need not have a local receipt. Require both a
+    // host-approved check of this source and the saved choice on this run.
+    if (!saved && handoffOwner === "codex-relay" && typeof codexRelayFetch === "function") {
+      if (signal?.aborted || journalRoot !== undefined && journalRoot !== "managed"
+        || task.run.terminalId !== terminalId || task.run.runId !== expectedRunId
+        || task.attempts !== expectedAttempt || task.revision !== expectedTaskRevision
+        || typeof expectedTurnId !== "string" || !UUID.test(expectedTurnId)) return null;
+      const record = await readRecord(root, project, terminalId);
+      if (record.revision !== expectedRevision || record.nativeSessionId !== expectedSessionId
+        || compactionReloadPending(record)) return null;
+      const bound = externalHandoffBinding(record, task, tasks);
+      if (!bound) return null;
+      const session = await ownedCodexHandoffSession(record);
+      if (session?.files.length !== 1) return null;
+      return { external: { ...bound, turnId: expectedTurnId, sessionVersion: session.version },
+        session, generation: handoffGeneration(record), status: record.status };
+    }
+    if (!saved?.receipt || saved.summary.reason || saved.receipt.targetSessionId && !saved.receipt.targetControlId) return null;
+    const { receipt } = saved;
+    const record = await readRecord(root, project, receipt.terminalId);
+    if (record.agentType !== "codex" || record.agentId !== receipt.agentId
+      || !sameHandoffSource(record, receipt.terminalRevision, receipt.sourceRunId, receipt.sourceSessionId)
+      || record.runnerPid !== task.run.runnerPid || record.cliPid !== task.run.workerPid) return null;
+    const observation = { ...saved, observedRevision: record.revision };
+    if (deps.readbackTargetSession === "managed" && receipt.targetSessionId) {
+      if (typeof deps.withLiveControl !== "function" || !receipt.targetControlPid
+        || journalRoot !== undefined && journalRoot !== "managed") return null;
+      observation.target = handoffTargetRecord(record, { terminalId: receipt.terminalId, runId: receipt.targetRunId,
+        controlId: receipt.targetControlId, sessionId: receipt.targetSessionId, pid: receipt.targetControlPid });
+    }
+    return observation;
+  };
+  try {
+    const saved = await lookup();
+    if (!saved) return blocked("receipt_unconfirmed");
+    if (saved.external) {
+      const expected = saved.external;
+      const { reviewedAt } = await inspectCodexSessionMetrics(saved.session, { reviewTurnId: expected.turnId });
+      if (!Number.isFinite(reviewedAt) || reviewedAt < Date.parse(expected.claimStartedAt)
+        || reviewedAt > (deps.now ?? Date.now)()) return blocked("receipt_unconfirmed");
+      // Only scan the rollout once. The source file version, checkpoint and
+      // task/terminal ownership must still agree at the network boundary.
+      const current = async () => isDeepStrictEqual(saved, await lookup()) && !signal?.aborted;
+      const result = await reviewCodexHandoff({
+        journalRoot: terminalHandoffJournalRoot(root, terminalId), signal,
+        codexRelayFetch: async (url, options) => {
+          if (!await current()) throw new Error("handoff_changed");
+          options.signal.throwIfAborted();
+          return codexRelayFetch(url, options);
+        },
+      }, { expected });
+      return await current() ? result : blocked("observation_changed");
+    }
+    const { receipt } = saved;
+    const expected = { project, agentId: receipt.agentId, terminalId: receipt.terminalId, terminalRevision: receipt.terminalRevision,
+      claimId: taskId, claimAttempt: receipt.claimAttempt, claimRevision: receipt.claimRevision,
+      claimStartedAt: receipt.claimStartedAt, claimCheckpointSequence: receipt.claimCheckpointSequence,
+      sessionId: receipt.sourceSessionId, runId: receipt.sourceRunId,
+      turnId: receipt.sourceTurnId, sessionVersion: receipt.sourceVersion };
+    // The readback can yield to a checkpoint or window change. Recheck
+    // immediately before contacting the target and again before disclosure.
+    const readbackTargetSession = saved.target || typeof deps.readbackTargetSession === "function" ? async request => {
+      if (!isDeepStrictEqual(saved, await lookup()) || request.signal.aborted || signal?.aborted) throw new Error("handoff_changed");
+      return saved.target ? readCodexHandoffDelivery(saved.target, { withLiveControl: deps.withLiveControl, signal: request.signal })
+        : deps.readbackTargetSession(request);
+    } : undefined;
+    const result = await reviewCodexHandoff({ journalRoot: saved.directory, readbackTargetSession, timeoutMs: deps.timeoutMs, signal },
+      { expected, initialPrompt, sourceSnapshot });
+    if (!isDeepStrictEqual(saved, await lookup()) || signal?.aborted) return blocked("observation_changed");
+    return result;
+  } catch { return blocked("receipt_unconfirmed"); }
+}
+
+// Explicit inspection can show saved metrics with thresholds off or while the
+// window is busy. It never makes those readings eligible on their own.
+export async function readTerminalAutoHandoffDiagnostics(root, { project, terminalId, expectedRunId, expectedSessionId }, deps = {}) {
+  if (expectedRunId != null) match(expectedRunId, UUID, "run ID");
+  if (expectedSessionId != null) match(expectedSessionId, UUID, "session ID");
+  const record = await readRecord(root, project, terminalId);
+  const changed = () => fail("terminal_changed", "The CLI window or session changed. Refresh the window before checking again.");
+  if (expectedRunId !== undefined && expectedRunId !== (record.runId ?? null)
+    || expectedSessionId !== undefined && expectedSessionId !== (record.nativeSessionId ?? null)) changed();
+  if (record.agentType !== "codex" || record.kind === "background")
+    return projectTerminalAutoHandoffDiagnostics({ reason: "unsupported_terminal_type", metrics: { reason: "session_unavailable" } });
+
+  const observed = await readCodexHandoffMetrics(record, deps);
+  const configuration = codexHandoffConfiguration(record);
+  const candidate = configuration.eligible === false ? configuration
+    : await inspectRecordedAutoHandoff(root, record, deps, () => observed);
+  const latest = await readRecord(root, project, terminalId);
+  if (latest.runId !== record.runId || latest.nativeSessionId !== record.nativeSessionId) changed();
+  if (latest.revision !== record.revision || terminalHandoffOwner(latest) !== terminalHandoffOwner(record))
+    return projectTerminalAutoHandoffDiagnostics({ reason: "observation_changed", metrics: { reason: "session_unavailable" } });
+  const { metrics } = observed;
+  const reason = candidate.reason === "below_threshold" && configuration.maxInputTokens != null && metrics.lastInputTokens == null
+    ? "token_usage_unavailable" : candidate.reason;
+  return projectTerminalAutoHandoffDiagnostics({ eligible: candidate.eligible, reason, thresholds: configuration, metrics });
+}
+
 export async function readTerminalDelivery(root, input, deps = {}) {
   const record = await readRecord(root, input.project, input.terminalId);
   if (record.agentType !== "codex") fail("unsupported_terminal_type", "Native delivery inspection requires a Codex CLI window.");
@@ -2268,7 +3043,7 @@ async function deliverOwnedCodexInbox(root, { project, terminalId }, deps) {
       else idle?.delete(idleKey);
       return { state: "inactive" };
     }
-    if (compactionReloadPending(record)) { idle?.delete(idleKey); return { state: "held" }; }
+    if (heldForHandoff(record) || compactionReloadPending(record)) { idle?.delete(idleKey); return { state: "held" }; }
     const activity = await (deps.readActivity ?? readTerminalActivity)(record);
     const hold = inboxHoldReason(record, activity);
     if (hold && (activity || !coldCodexHold(hold) || record.codexRecovery?.code !== "codex_hook_unconfirmed")) {
@@ -2304,10 +3079,7 @@ async function deliverOwnedCodexInbox(root, { project, terminalId }, deps) {
     if (pruned) { inbox.state = inboxState(inbox); record.codexInbox = inbox; await save(root, record, deps, { revision: false }); }
     if (due && inbox.receipts[due.clientUserMessageId])
       return { operation: "receipt", record, attempt: due, generation: codexInboxGeneration(record) };
-    const pickup = record.reopenPickup;
-    const startupKey = pickup?.runId === record.runId && pickup.taskId ? `task:${pickup.taskId}:0` : null;
-    const fresh = events.filter(event => event.key !== startupKey
-      && (!inbox.deliveries[event.key] || inbox.deliveries[event.key] === "not_sent" && retryDue));
+    const fresh = freshCodexInboxEvents(record, inbox, events, retryDue);
     if (!fresh.length) {
       if (!pruned && version && version === await workflowFileVersion(root, project)) {
         const claimPids = inboxClaimPids(workflow.tasks, record.agentId, automaticDeliveryAfter(time));
@@ -2475,12 +3247,13 @@ export async function interruptTerminalTurn(root, input, deps = {}) {
     || !Number.isSafeInteger(input.expectedTaskRevision) || input.expectedTaskRevision < 1)
     fail("invalid_request", "An explicit user stop and the exact current task attempt are required.");
   const { project, terminalId } = input;
-  const fingerprint = hash(["interrupt_turn", project, terminalId, input.expectedRunId, input.expectedSessionId,
+  const fingerprintFor = name => hash(["interrupt_turn", name, terminalId, input.expectedRunId, input.expectedSessionId,
     input.expectedTurnId, input.taskId, input.expectedAttempt, input.expectedTaskRevision]);
+  const fingerprint = fingerprintFor(project);
   const release = await acquireDirectoryLock(path.join(location(root, project), `${terminalId}.recovery.lock`));
   try {
     const initial = await readRecord(root, project, terminalId);
-    const old = previousRequest(initial, input.requestId, fingerprint);
+    const old = previousRequest(initial, input.requestId, fingerprint, fingerprintFor);
     if (old) return interruptionResult(initial, old, true);
     expectRevision(initial, input.expectedRevision);
     if (!initial.nativeControl || initial.nativeControl.runId !== initial.runId) fail("native_control_unsupported", "This window has no owned native control connection.");
@@ -2593,12 +3366,13 @@ export async function continueTerminalTurn(root, input, deps = {}) {
     || typeof input.message !== "string" || !input.message.trim() || input.message.length > 4000 || input.message.includes("\0"))
     fail("invalid_request", "Confirm the existing work and provide this attempt's continuation.");
   const { project, terminalId } = input;
-  const fingerprint = hash(["continue_turn", project, terminalId, input.expectedRunId, input.expectedSessionId,
+  const fingerprintFor = name => hash(["continue_turn", name, terminalId, input.expectedRunId, input.expectedSessionId,
     input.expectedTurnId, input.taskId, input.expectedAttempt, input.message]);
+  const fingerprint = fingerprintFor(project);
   const release = await acquireDirectoryLock(path.join(location(root, project), `${terminalId}.recovery.lock`));
   try {
     const initial = await readRecord(root, project, terminalId);
-    const previous = previousRequest(initial, input.requestId, fingerprint);
+    const previous = previousRequest(initial, input.requestId, fingerprint, fingerprintFor);
     if (previous) return continuationResult(initial, previous, true);
     expectRevision(initial, input.expectedRevision);
     if (initial.agentType !== "codex") fail("unsupported_terminal_type", "Explicit turn continuation requires a Codex CLI window.");
@@ -2750,7 +3524,7 @@ export async function readTerminalContinuation(root, input, deps = {}) {
 }
 
 const codexRecoveryGeneration = record => hash([record.runId, record.nativeSessionId, record.revision, record.selectedChannelId, record.channelMode,
-  record.runnerPid, record.cliPid, record.status, record.recover, record.recoverySettings]);
+  record.runnerPid, record.cliPid, record.status, record.recover, record.recoverySettings, ownsLocalHandoff(record)]);
 const compactionReloadPending = record => record.compactionChange?.runId === record.runId
   && ["stopping", "starting"].includes(record.compactionChange.state);
 const codexRetryAt = (recovery, settings) => Math.max(Date.parse(recovery.lastAttempt?.at) || 0, Date.parse(recovery.lastSentAt) || 0)
@@ -2817,6 +3591,7 @@ async function deliverOwnedCodexRecovery(root, { project, terminalId }, deps) {
   // App-server startup and native queue I/O must not hold the project-wide
   // terminal lock: another window needs that same lock to register its worker.
   const initial = await readRecord(root, project, terminalId);
+  if (heldForHandoff(initial)) return { state: "waiting_for_user", code: "handoff_review_required" };
   if (manualStopHeld(initial)) return { state: "waiting_for_user", code: "manual_stop" };
   if (compactionReloadPending(initial)) return { state: "waiting_for_session", code: "compaction_reload_pending" };
   const observedGeneration = codexRecoveryGeneration(initial);
@@ -2986,6 +3761,10 @@ async function deliverOwnedCodexRecovery(root, { project, terminalId }, deps) {
       if (code === "codex_replay_recovery_failed") recovery.replayStop = { at: stamp, turnId: turn.id, sessionId: record.nativeSessionId };
       return observe("waiting_for_user", code);
     }
+    if (newSession && !ownsLocalHandoff(record)) {
+      recovery.nextAttemptAt = null;
+      return observe("waiting_for_user", "external_handoff");
+    }
     if (newSession && !record.runnerCapabilities?.includes("fresh_session"))
       return observe("waiting_for_user", "codex_restart_requires_runner_update");
     if (!newSession && !replayInPlace && retryFailure?.recovery !== "transient") return observe("waiting_for_user",
@@ -3135,8 +3914,10 @@ export async function readTerminalSessionHandoff(root, input, deps = {}) {
     const bound = env.KELIVO_BRIDGE_TERMINAL_ID !== undefined || env.KELIVO_BRIDGE_RUN_ID !== undefined;
     if (bound && (env.KELIVO_BRIDGE_TERMINAL_ID !== record.id || typeof env.KELIVO_BRIDGE_ROOT !== "string"
       || path.resolve(env.KELIVO_BRIDGE_ROOT) !== path.resolve(root) || env.KELIVO_BRIDGE_PROJECT !== record.project
-      || env.KELIVO_BRIDGE_RUN_ID !== record.runId || env.KELIVO_BRIDGE_AGENT_ID !== record.agentId))
+      || env.KELIVO_BRIDGE_RUN_ID !== record.runId || env.KELIVO_BRIDGE_AGENT_ID !== record.agentId
+      || env.KELIVO_BRIDGE_CHILD_ID !== record.mcpChildId))
       fail("terminal_identity_unconfirmed", "Read the handoff only from the current native run.");
+    if (bound) await currentTerminalRun(record, deps);
     if (!record.nativeSessionId) {
       const session = await nativeSession(record);
       if (!session?.id) fail("terminal_not_ready", "The fresh session is not confirmed yet.");
@@ -3220,11 +4001,302 @@ async function skipInactiveCodexDelivery(root, terminal, deps, exited, key, disc
   } catch { exited.delete(key); return false; }
 }
 
+// Alerts are independent of retry and automatic inbox pickup. Only scan the
+// tail of a changed owned rollout, and count turns only for a matched stop.
+async function alertCodexLimit(root, terminal, deps, cache, key) {
+  const time = (deps.now ?? Date.now)(), launch = Date.parse(terminal.launchRequestedAt);
+  if (terminal.status !== "running" || terminal.kind === "background" || !UUID.test(terminal.runId ?? "")
+    || !UUID.test(terminal.nativeSessionId ?? "") || !Number.isFinite(launch)
+    || !(time - Date.parse(terminal.lastHeartbeatAt) < RUNNER_HEARTBEAT_TTL_MS)) return;
+  const session = await ownedCodexHandoffSession(terminal, codexDisplayReaders);
+  if (!session) return;
+  const generation = hash([terminal.runId, terminal.nativeSessionId, session.version]);
+  if (cache?.get(key) === generation) return;
+  const end = await readCodexRolloutEnd(session);
+  // A write can race the clock sample above; let the next poll confirm it.
+  if (end?.completedAt > time) return;
+  if (end?.limit && end.completedAt >= launch) {
+    const metrics = await inspectCodexSessionMetrics(session, { stoppedTurnId: end.id });
+    if (["rollout_changed", "turn_in_progress"].includes(metrics.reason)) return;
+    const checked = await locked(root, terminal.project, async () => {
+      const record = await readRecord(root, terminal.project, terminal.id);
+      if (record.agentType !== "codex" || !AGENT.test(record.agentId ?? "") || record.status !== "running"
+        || record.runId !== terminal.runId || record.nativeSessionId !== terminal.nativeSessionId
+        || (await observation(record, deps, false)).state !== "running") return "changed";
+      return notifyCodexLimit(root, record, end, metrics, async () => {
+        const activity = await (deps.readActivity ?? readTerminalActivity)(record);
+        if (activity?.phase === "working" && !(Date.parse(activity.updatedAt) < end.completedAt)) return false;
+        return (await ownedCodexHandoffSession(record))?.version === session.version;
+      });
+    });
+    if (checked === "changed") return;
+  }
+  cache?.set(key, generation);
+}
+
+// A restart can repeat observation or notification, never a stop, launch or
+// dispatch. The small registry marker also covers vetoes before journal.claim.
+function heldForHandoff(record) {
+  const attempt = record.handoffAttempt;
+  return attempt && (attempt.runId === record.runId || attempt.targetRunId === record.runId)
+    && (attempt.state !== "finished" || attempt.review);
+}
+
+function managedLaunchSeal(record, prepared, env) {
+  // Run IDs, generated by the host, are bound separately. Only store a digest;
+  // never put launch arguments, policy configuration or environment in receipts.
+  const environment = Object.keys(env).sort().filter(key => !["KELIVO_BRIDGE_RUN_ID", "KELIVO_BRIDGE_CHILD_ID",
+    "WT_SESSION", "WT_PROFILE_ID"].includes(key)).map(key => [key, env[key]]);
+  return hash([prepared.executable, environment, process.execPath, serverScript, record.cwd, record.homeDirectory,
+    record.project, record.agentId, record.id, record.installationRoot, record.selectedChannelId, record.channelMode,
+    record.startup, record.autoCompactTokens, prepared.windowsSandbox]);
+}
+
+async function managedHandoffHost(root, source, candidate, deps, signal) {
+  const { observeManagedSettings } = await import("./codex-handoff-preferences.mjs");
+  const bound = candidate.evidence, { project, terminalId, sessionId, runId } = bound;
+  const nextRun = randomUUID(), live = deps.withLiveControl ?? withCodexLiveControl;
+  const host = { bound, generation: bound.terminalGeneration };
+  const read = () => readRecord(root, project, terminalId);
+  const time = deps.now ?? Date.now;
+  // A new, empty TUI need not have written a rollout yet. Discover only a
+  // unique, newly loaded thread on the descriptor of this exact target run.
+  async function bindEmptyTarget(row) {
+    const threadId = await live(row, async request => {
+      const page = await request("thread/loaded/list", { limit: 2 });
+      const [id] = page.data ?? [];
+      if (!page.data?.length) return null;
+      if (page.partial || page.nextCursor !== null || page.data.length !== 1 || !UUID.test(id)
+        || row.previousNativeSessionIds.includes(id)) throw new Error("target_changed");
+      const reply = await request("thread/read", { threadId: id, includeTurns: false });
+      const thread = reply.thread;
+      if (reply.partial || thread?.id !== id || thread.cwd !== source.cwd || !["cli", "vscode"].includes(thread.source)
+        || thread.ephemeral || thread.archived || thread.forkedFromId || thread.parentThreadId || thread.turns?.length
+        || !(thread.createdAt * 1000 + 999 >= Date.parse(row.launchRequestedAt))) throw new Error("target_changed");
+      return thread.status?.type === "idle" && thread.canAcceptDirectInput === true ? id : null;
+    }, { signal });
+    if (!threadId) return;
+    await locked(root, project, async () => {
+      const current = await read();
+      if (current.nativeSessionId || handoffGeneration(current) !== handoffGeneration(row)) return;
+      current.nativeSessionId = threadId;
+      current.nativeSessionSource = "owned_live_server";
+      await save(root, current, deps, { signal });
+    });
+  }
+  async function waitFor(check) {
+    const deadline = performance.now() + (deps.handoffWaitMs ?? 30000);
+    do {
+      signal.throwIfAborted();
+      const row = await read();
+      if (await check(row)) return row;
+      if (row.status === "error" || row.handoffAttempt?.sessionId !== sessionId) break;
+      await delay(150, undefined, { signal });
+    } while (performance.now() < deadline);
+    throw new Error("handoff_unconfirmed");
+  }
+  async function observeHandoffLaunch(expected) {
+    const seal = source.nativeControl.launchSeal;
+    if (!/^[0-9a-f]{64}$/.test(seal ?? "")) throw new Error("launcher_unconfirmed");
+    const { settings, resolved } = await live(source, request => observeManagedSettings(source, request, hash), { signal });
+    const preferenceArgs = ["--model", settings.model, ...cliPreferenceArgs("codex", settings),
+      "-c", `approvals_reviewer=${JSON.stringify(settings.approvalsReviewer)}`];
+    const identity = hash([seal, nextRun, preferenceArgs, resolved]);
+    const binding = { terminalId, runId, sessionId, cwd: source.cwd, turnId: expected.turnId, observedAt: time() };
+    host.plan = { seal, identity, settings, preferenceArgs };
+    return { current: { ...binding, source: "owned_live_effective_settings", settings },
+      candidate: { identity, cwd: source.cwd, preferenceArgs },
+      target: { ...binding, source: "native_resolved_launch_settings", launchIdentity: identity, settings: resolved } };
+  }
+  const adapters = {
+    ...deps, [managedHandoff]: host, signal, withLiveControl: live, journalRoot: "managed",
+    submitInitialPrompt: "managed", readbackTargetSession: "managed",
+    async withSourceLock(expected, run) {
+      const release = await acquireDirectoryLock(path.join(location(root, project), terminalId + ".recovery.lock"), { waitMs: 1500 });
+      try {
+        signal.throwIfAborted();
+        const row = await read();
+        if (row.handoffAttempt?.sessionId !== sessionId || row.handoffAttempt.state !== "reserved"
+          || !ownsLocalHandoff(row) || row.handoffSettings?.enabled !== true) return;
+        return await run();
+      } finally { await release(); }
+    },
+    async observeHandoffLaunch(expected, at) {
+      const proof = await (deps.observeHandoffLaunch ?? observeHandoffLaunch)(expected, at);
+      const relayed = source.requests.some(row => row.action === "session_handoff_requested" && row.runId === runId);
+      const completedTurns = candidate.metrics.turnsConfidence === "verified" ? candidate.metrics.turns : null;
+      return { ...proof, firstTurn: { relayed, completedTurns, failureKind: bound.limitStop ? "limit" : null } };
+    },
+    async stopSource() {
+      const sent = await closeTerminalWindow(root, { project, terminalId, expectedRunId: runId, expectedSessionId: sessionId,
+        expectedRevision: bound.terminalRevision, requestId: candidate.request.requestId }, adapters);
+      if (sent !== true) return false;
+      await waitFor(async row => {
+        if (row.runId !== runId || !normalCodexExit(row) || row.nativeControl?.state !== "closed") return false;
+        for (const pid of [row.runnerPid, row.cliPid, row.nativeControl.tuiPid])
+          if (await (deps.isAlive ?? isProcessAlive)(pid) !== false) return false;
+        return true;
+      });
+      return true;
+    },
+    async startTargetSession({ requestId, launchIdentity }) {
+      const launch = await withSessionLifecycle(root, () => locked(root, project, async () => {
+        const row = await read();
+        if (signal.aborted || !host.exit || handoffGeneration(row) !== host.exit.generation
+          || row.handoffAttempt?.state !== "reserved" || row.handoffAttempt.sessionId !== sessionId
+          || !ownsLocalHandoff(row) || row.handoffSettings?.enabled !== true || manualStopHeld(row)
+          || !deps.observeHandoffLaunch && host.plan?.identity !== launchIdentity) throw new Error("handoff_changed");
+        row.previousNativeSessionIds = [...new Set([...(row.previousNativeSessionIds ?? []), sessionId])];
+        Object.assign(row.handoffAttempt, { state: "starting", targetRunId: nextRun, launchIdentity });
+        if (host.plan) {
+          const { model, effort, sandbox, approvalPolicy, approvalsReviewer } = host.plan.settings;
+          Object.assign(row, { model, effort, sandbox, approvalPolicy });
+          Object.assign(row.handoffAttempt, { approvalsReviewer, launchSeal: host.plan.seal,
+            preferenceHash: hash(host.plan.preferenceArgs) });
+        }
+        for (const key of ["mcpChildId", "nativeControl", "nativeSessionSource", "taskResume", "sessionRecovery", "reopenPickup",
+          "initialTask", "compactionChange", "codexRecovery", "codexInbox", "channelSwitch"]) delete row[key];
+        Object.assign(row, { runId: nextRun, nativeSessionId: null, candidateSessionId: null, launchTaskId: null,
+          activityStoreId: nextRun, nativeControlEnabled: true, nativeTabIdentity: { schemaVersion: 1, runId: nextRun },
+          status: "starting", runnerPid: null, cliPid: null, launcherPid: null, lastHeartbeatAt: null, lastError: null,
+          windowKey: `bridge-${terminalId}-${nextRun.slice(0, 8)}`, launchRequestedAt: now(deps) });
+        row.requests.push({ id: requestId, action: "session_handoff_requested", fingerprint: hash([runId, sessionId, nextRun]), runId: nextRun });
+        row.history.push({ event: "launch_requested", at: row.launchRequestedAt, runId: nextRun, windowKey: row.windowKey,
+          selectedChannelId: row.selectedChannelId, model: row.model, resumeSessionId: null });
+        await save(root, row, deps, { signal });
+        return row;
+      }));
+      signal.throwIfAborted();
+      const started = await (deps.launch ?? launchNativeWindow)({ ...launch, root: path.resolve(root) });
+      if (!started?.accepted) throw new Error("launch_unconfirmed");
+      const target = await waitFor(async row => {
+        if (row.runId !== nextRun || row.status !== "running" || !controlledCodexRun(row) || row.cliPid !== row.nativeControl.pid) return false;
+        if (!row.nativeSessionId) await bindEmptyTarget(row);
+        return UUID.test(row.nativeSessionId ?? "") && !row.previousNativeSessionIds.includes(row.nativeSessionId);
+      });
+      const pids = [target.runnerPid, target.cliPid, target.nativeControl.tuiPid];
+      if (new Set(pids).size !== 3 || !pids.every(pid => Number.isSafeInteger(pid) && pid > 0)
+        || !isDeepStrictEqual(target.history.slice(0, launch.history.length), launch.history)
+        || target.handoffAttempt?.launchIdentity !== launchIdentity || !ownsLocalHandoff(target) || manualStopHeld(target)
+        || target.handoffSettings?.enabled !== true || target.agentId !== source.agentId || target.homeDirectory !== source.homeDirectory
+        || target.cwd !== source.cwd || target.selectedChannelId !== source.selectedChannelId || target.channelMode !== source.channelMode
+        || !isDeepStrictEqual(target.handoffSettings, source.handoffSettings) || target.autoReceive !== source.autoReceive
+        || target.autoCompactTokens !== source.autoCompactTokens || target.createdByAgentId !== source.createdByAgentId
+        || host.plan && target.nativeControl.launchSeal !== host.plan.seal) throw new Error("target_changed");
+      host.target = { record: target, generation: handoffGeneration(target), launchIdentity };
+      return { started: true, terminalId, requestId, sessionId: target.nativeSessionId, nativeControl: target.nativeControl, launchIdentity };
+    },
+    async applyTargetSettings({ target }) {
+      // Preferences are applied at process creation. No mutable second launch
+      // or fallback; the live target must independently prove them at submit.
+      return target?.runId === nextRun && handoffGeneration(await read()) === host.target.generation;
+    },
+    async observeHandoffTarget({ target, request }) {
+      const { record, launchIdentity } = host.target;
+      const { settings } = await observeManagedSettings(record, request, hash);
+      return { ...target, launchIdentity, cwd: record.cwd, source: "owned_live_effective_settings", observedAt: time(), settings };
+    },
+  };
+  if (deps.observeHandoffTarget) adapters.observeHandoffTarget = deps.observeHandoffTarget;
+  return adapters;
+}
+
+async function publishHandoffOutcome(root, record, deps) {
+  const attempt = record.handoffAttempt;
+  if (attempt?.state !== "finished" || attempt.notified) return;
+  const sent = await notifyCodexHandoff(root, record, attempt);
+  if (sent === "sent" || sent === "duplicate" || sent === "unaddressed") await locked(root, record.project, async () => {
+    const current = await readRecord(root, record.project, record.id);
+    if (current.handoffAttempt?.sessionId !== attempt.sessionId) return;
+    current.handoffAttempt.notified = true;
+    await save(root, current, deps, { revision: false });
+  });
+}
+
+async function autoHandoffPass(root, terminal, deps, jobs, key, below) {
+  const { project, id, nativeSessionId: sessionId } = terminal;
+  const read = () => readRecord(root, project, id);
+  // An interrupted host cannot leave an unreported reservation forever. A
+  // cold monitor may flag it for review but must never restart its operation.
+  if (terminal.handoffAttempt?.deadline <= Date.now() && terminal.handoffAttempt.state !== "finished") {
+    await withTerminalHandoffLock(root, { project, terminalId: id }, () => locked(root, project, async () => {
+      const current = await read(), attempt = current.handoffAttempt;
+      if (attempt?.sessionId !== terminal.handoffAttempt.sessionId || attempt.state === "finished") return;
+      Object.assign(attempt, { state: "finished", review: true, outcome: "unknown" });
+      await save(root, current, deps, { revision: false });
+    }));
+    await publishHandoffOutcome(root, await read(), deps);
+    return true;
+  }
+  if (terminal.handoffAttempt?.state === "finished" && !terminal.handoffAttempt.notified)
+    await publishHandoffOutcome(root, await read(), deps);
+  if (heldForHandoff(terminal)) return true;
+  if (terminal.status !== "running" || terminal.kind === "background" || !controlledCodexRun(terminal)
+    || !UUID.test(sessionId ?? "") || terminal.handoffAttempt?.sessionId === sessionId) return false;
+  const record = await read();
+  if (record.runId !== terminal.runId || record.nativeSessionId !== sessionId || record.agentType !== "codex"
+    || !ownsLocalHandoff(record) || record.handoffSettings?.enabled !== true || heldForHandoff(record)) return false;
+  const signal = AbortSignal.timeout(90000);
+  // Cache only a negative threshold decision for this exact owned file.
+  // Never cache an eligible plan, queue, idle turn or claim observation.
+  let version;
+  const candidate = await inspectRecordedAutoHandoff(root, record, { ...deps, signal }, async () => {
+    const session = await ownedCodexHandoffSession(record);
+    if (!session) return {};
+    version = hash([record.runId, sessionId, session.version, record.handoffSettings]);
+    if (below.get(key) === version) return {};
+    return readCodexHandoffMetrics(record, deps, session);
+  });
+  if (candidate.reason === "below_threshold") below.set(key, version);
+  if (!candidate.eligible || signal.aborted) return false;
+  const bound = candidate.evidence;
+  const reserved = await locked(root, project, async () => {
+    const row = await read();
+    if (row.handoffAttempt?.sessionId === sessionId || heldForHandoff(row) || handoffGeneration(row) !== bound.terminalGeneration
+      || !ownsLocalHandoff(row) || row.handoffSettings?.enabled !== true) return false;
+    row.handoffAttempt = { state: "reserved", deadline: Date.now() + 120000, runId: bound.runId, sessionId, claimId: bound.claimId,
+      claimAttempt: bound.claimAttempt, claimStartedAt: bound.claimStartedAt };
+    await save(root, row, deps, { revision: false, signal });
+    return true;
+  });
+  if (!reserved) return heldForHandoff(await read());
+  // Do not stall inbox pickup for unrelated windows while a TUI exits.
+  jobs.set(key, runManagedHandoff(root, record, candidate, deps, signal).catch(() => {}).finally(() => jobs.delete(key)));
+  return true;
+}
+
+async function runManagedHandoff(root, record, candidate, deps, signal) {
+  const { project, id, nativeSessionId: sessionId } = record, bound = candidate.evidence;
+  let result, host;
+  try {
+    const adapters = await managedHandoffHost(root, record, candidate, deps, signal);
+    host = adapters[managedHandoff];
+    const initialPrompt = bound.claimId ? undefined : `CLI Link project=${project}, agentId=${record.agentId}. `
+      + `This is a fresh conversation after session ${sessionId}. Check cli_link_get_next_work. `
+      + "Read the existing task and handoff before acting. Do not claim or repeat work without confirmation.";
+    result = await runTerminalAutoHandoff(root, { enabled: true, candidate, title: record.title, initialPrompt }, adapters);
+  } catch { result = { status: "unknown" }; }
+  const finished = await locked(root, project, async () => {
+    const row = await readRecord(root, project, id), attempt = row.handoffAttempt;
+    if (attempt?.sessionId !== sessionId) return null;
+    const confirmed = result.status === "confirmed";
+    const current = host?.target && handoffGeneration(row) === host.target.generation && controlledCodexRun(row);
+    const boundLease = confirmed && current && (!bound.claimId || result.proof === "first_message"
+      && await bindDeliveredHandoff(root, bound, row).catch(() => false));
+    Object.assign(attempt, { state: "finished", started: !!host?.target, review: !boundLease || result.review?.needsReview !== false,
+      outcome: confirmed && result.proof === "first_turn_queued" ? "queued" : result.status });
+    await save(root, row, deps, { revision: false });
+    return row;
+  });
+  if (finished) await publishHandoffOutcome(root, finished, deps);
+}
+
 export function startCodexInboxMonitor(root, { intervalMs = 3000, ...deps } = {}) {
   let stopped = false, running = false, inFlight = Promise.resolve();
   const exited = new Map();
   const idle = new Map(), observations = new Map();
-  const discovery = new Map(), quietApprovals = new Map();
+  const discovery = new Map(), quietApprovals = new Map(), limitAlerts = new Map();
+  const handoffs = new Map(), below = new Map();
   const pass = async () => {
     running = true;
     const seen = new Set(), discovered = new Set();
@@ -3237,7 +4309,12 @@ export function startCodexInboxMonitor(root, { intervalMs = 3000, ...deps } = {}
           const key = `${terminal.project}:${terminal.id}`;
           discovered.add(key);
           await clearStaleNativeApproval(terminal, deps, quietApprovals).catch(() => {});
-          if (terminal.agentType !== "codex" || !terminal.recover && !terminal.autoReceive) continue;
+          if (terminal.agentType !== "codex") continue;
+          if (handoffs.has(key)) continue;
+          if (terminal.handoffSettings?.enabled === true && ownsLocalHandoff(terminal) && handoffs.size < 2
+            && await autoHandoffPass(root, terminal, deps, handoffs, key, below).catch(() => true)) continue;
+          await alertCodexLimit(root, terminal, deps, limitAlerts, key).catch(() => {});
+          if (!terminal.recover && !terminal.autoReceive) continue;
           seen.add(key);
           if (await skipInactiveCodexDelivery(root, terminal, deps, exited, key, discovery)) { idle.delete(key); continue; }
           const identity = { project: terminal.project, terminalId: terminal.id };
@@ -3250,10 +4327,10 @@ export function startCodexInboxMonitor(root, { intervalMs = 3000, ...deps } = {}
       }
     } catch { /* The next local pass can retry discovery; sending receipts stay durable. */ }
     finally {
-      if (stopped) for (const cache of [exited, idle, observations, discovery, quietApprovals]) cache.clear();
+      if (stopped) for (const cache of [exited, idle, observations, discovery, quietApprovals, limitAlerts]) cache.clear();
       else {
         for (const cache of [exited, idle, observations]) for (const key of cache.keys()) if (!seen.has(key)) cache.delete(key);
-        for (const cache of [discovery, quietApprovals]) for (const key of cache.keys()) if (!discovered.has(key)) cache.delete(key);
+        for (const cache of [discovery, quietApprovals, limitAlerts, below]) for (const key of cache.keys()) if (!discovered.has(key)) cache.delete(key);
       }
       running = false;
     }
@@ -3264,10 +4341,11 @@ export function startCodexInboxMonitor(root, { intervalMs = 3000, ...deps } = {}
   };
   const timer = setInterval(tick, intervalMs);
   timer.unref();
-  return { close() {
+  return { tick, close() {
     stopped = true;
-    for (const cache of [exited, idle, observations, discovery, quietApprovals]) cache.clear();
-    clearInterval(timer); return inFlight;
+    for (const cache of [exited, idle, observations, discovery, quietApprovals, limitAlerts]) cache.clear();
+    clearInterval(timer); below.clear();
+    return inFlight.then(() => Promise.all(handoffs.values()));
   } };
 }
 
@@ -3343,7 +4421,7 @@ function removedWindowResult(input, terminal, duplicate) {
     windowRemoved: true, duplicate: Boolean(duplicate) };
 }
 
-function windowUsedByWork(record, state) {
+export function windowUsedByWork(record, state) {
   const neededByTask = state.tasks.some(task => !["completed", "cancelled"].includes(task.status) &&
     (task.targetAgentId === record.agentId || task.assignedAgentId === record.agentId || task.execution?.agentId === record.agentId ||
       task.replyToAgentId === record.agentId || task.run?.terminalId === record.id));
@@ -3569,7 +4647,8 @@ export async function manageTerminalSession(root, input, deps = {}) {
   const deleteWindow = input.deleteWindow === true;
   if (deleteWindow && input.removeEmptyWindow) fail("invalid_request", "Choose one window deletion scope.");
   const removeEmptyWindow = input.removeEmptyWindow === true || deleteWindow;
-  const fingerprint = hash({ action: "session", terminalId: input.terminalId, expectedRevision: input.expectedRevision,
+  const fingerprint = removeWindow ? windowRemovalFingerprint(input.terminalId, input.expectedRevision)
+    : hash({ action: "session", terminalId: input.terminalId, expectedRevision: input.expectedRevision,
     operation: input.action, expectedSessionVersion: input.expectedSessionVersion, ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     ...(input.removeEmptyWindow ? { removeEmptyWindow: true } : {}), ...(deleteWindow ? { deleteWindow: true } : {}) });
   // Until the original receipt is read, a retry may already have changed native
@@ -3653,6 +4732,7 @@ function mcpConfig(root, project, agentId, terminalId, launch = null) {
     ...(terminalId ? { KELIVO_BRIDGE_TERMINAL_ID: terminalId } : {}),
     // Every owned window binds claims to its exact start. Inbox delivery remains opt-in.
     ...(launch?.runId ? { KELIVO_BRIDGE_RUN_ID: launch.runId } : {}),
+    ...(launch?.mcpChildId ? { KELIVO_BRIDGE_CHILD_ID: launch.mcpChildId } : {}),
     ...(launch?.autoReceive && launch.runId ? { KELIVO_BRIDGE_AUTO_RECEIVE: "1" } : {}),
   } };
 }
@@ -3665,10 +4745,11 @@ export async function codexShellMcpConfig(root, project, terminalId, env) {
     throw new Error("native_tool_stale_run");
   const record = await readRecord(root, project, terminalId);
   if (record.id !== terminalId || record.project !== project || record.agentType !== "codex"
-    || record.runId !== env.KELIVO_BRIDGE_RUN_ID || !path.isAbsolute(record.homeDirectory ?? "")
+    || record.runId !== env.KELIVO_BRIDGE_RUN_ID || record.mcpChildId !== env.KELIVO_BRIDGE_CHILD_ID
+    || !path.isAbsolute(record.homeDirectory ?? "")
     || path.relative(record.homeDirectory, env.CODEX_HOME) !== "") throw new Error("native_tool_stale_run");
   await currentTerminalRun(record, {});
-  return mcpConfig(root, project, record.agentId, record.id, { runId: record.runId });
+  return mcpConfig(root, project, record.agentId, record.id, { runId: record.runId, mcpChildId: record.mcpChildId });
 }
 
 async function currentTerminalRun(record, deps) {
@@ -3731,13 +4812,14 @@ async function withTerminalTaskRun(root, input, deps, operation, readRun = curre
   // take these locks in this order when updating the window's agent registration.
   return locked(root, input.project, async () => {
     const record = await readRecord(root, input.project, terminalId);
-    if (record.runId !== runId || record.agentId !== input.agentId || !["codex", "claude", "antigravity"].includes(record.agentType)) {
+    if (record.runId !== runId || record.mcpChildId !== env.KELIVO_BRIDGE_CHILD_ID
+      || record.agentId !== input.agentId || !["codex", "claude", "antigravity"].includes(record.agentType)) {
       fail("terminal_identity_unconfirmed", "This native terminal launch is no longer current.");
     }
     // A stale MCP process can retain this run's environment after its runner or
     // CLI exits. A live, reused PID cannot authorize a claim or result write,
     // even while the old heartbeat is still recent.
-    return operation(await readRun(record, deps));
+    return operation(await readRun(record, deps), record);
   });
 }
 
@@ -3753,6 +4835,22 @@ export async function sendTerminalMessage(root, input, deps = {}) {
 
 export function claimTerminalTask(root, input, deps = {}) {
   return withTerminalTaskRun(root, input, deps, terminalRun => claimTask(root, input, { terminalRun, processObservationDeps: deps }));
+}
+
+export function saveTerminalTaskCheckpoint(root, input, deps = {}) {
+  return withTerminalTaskRun(root, input, deps, terminalRun => saveTaskCheckpoint(root, input, { terminalRun }));
+}
+
+export function receiveTerminalTaskInstructions(root, input, deps = {}) {
+  return withTerminalTaskRun(root, input, deps, terminalRun => receiveTaskInstructions(root, input, { terminalRun }));
+}
+
+export function acknowledgeTerminalMessage(root, input, deps = {}) {
+  // Mail can precede a task. Hold the launch lock from session selection
+  // through the inbox write so a replacement cannot inherit a stale ACK.
+  return withTerminalTaskRun(root, input, deps, (_, record) => acknowledgeMessage(root, record
+    ? { ...input, targetSessionId: record.nativeSessionId ?? record.candidateSessionId ?? null }
+    : input), currentTerminalRun);
 }
 
 export function updateTerminalTask(root, input, deps = {}) {
@@ -4045,7 +5143,7 @@ export function nativeCliCommand(record, prepared, { platform = process.platform
   // channel/account gate. Keep the old MCP channel adapter for existing opted-in runs.
   const autoReceive = false;
   const bridge = mcpConfig(record.root, record.project, record.agentId, record.id,
-    { autoReceive, runId: record.runId });
+    { autoReceive, runId: record.runId, mcpChildId: record.mcpChildId });
   const model = record.model ?? prepared.channel.model;
   if (record.agentType === "antigravity") return antigravityCommand({ ...record, model }, prepared.executable,
     record.taskResume ? resumeTaskPrompt(record) : record.launchTaskId ? launchTaskPrompt(record) : null,
@@ -4061,6 +5159,8 @@ export function nativeCliCommand(record, prepared, { platform = process.platform
     if (record.fullAccess !== undefined && !record.sandbox && !record.approvalPolicy) args.push("--sandbox", record.fullAccess ? "danger-full-access" : "workspace-write",
       "--ask-for-approval", record.fullAccess ? "never" : "on-request");
     args.push(...cliPreferenceArgs(record.agentType, record));
+    if (record.handoffAttempt?.approvalsReviewer && record.handoffAttempt.targetRunId === record.runId)
+      args.push("-c", `approvals_reviewer=${JSON.stringify(record.handoffAttempt.approvalsReviewer)}`);
     const readOnly = record.sandbox === "read-only"
       || !record.sandbox && record.fullAccess === undefined && prepared.sandboxMode === "read-only";
     if (platform === "win32" && readOnly && !prepared.windowsSandbox
@@ -4075,8 +5175,10 @@ export function nativeCliCommand(record, prepared, { platform = process.platform
     // a competing native title would replace it with a directory/thread name.
     if (nativeTabStartingTitle(record)) args.push("-c", "tui.terminal_title=[]");
     if (record.autoCompactTokens != null) args.push("-c", `model_auto_compact_token_limit=${record.autoCompactTokens}`);
-    if (["starting", "ready"].includes(record.sessionRecovery?.state)) args.push(sessionRecoveryPrompt(record));
-    else if (record.taskResume) args.push(resumeTaskPrompt(record));
+    if (["starting", "ready"].includes(record.sessionRecovery?.state)) {
+      if (!ownsLocalHandoff(record)) fail("external_handoff", "Check the external handoff before continuing.");
+      args.push(sessionRecoveryPrompt(record));
+    } else if (record.taskResume) args.push(resumeTaskPrompt(record));
     else if (record.launchTaskId) args.push(launchTaskPrompt(record));
     return { command: prepared.executable, args };
   }
@@ -4142,6 +5244,15 @@ export function runNativeCli({ command, args, cwd, env, onSpawn, onExit, signal:
         .then(() => resolve({ exitCode, signal }), reject);
     });
   });
+}
+
+// A runner keeps its run and claim through an in-place restart. Give each
+// replacement its own MCP identity before the old worker PID can be replaced.
+// The first child and older windows use the run ID alone.
+function prepareReplacementChild(record) {
+  record.cliPid = null;
+  record.status = "starting";
+  record.mcpChildId = randomUUID();
 }
 
 export async function runOwnedTerminal(root, identity, deps = {}) {
@@ -4237,7 +5348,7 @@ export async function runOwnedTerminal(root, identity, deps = {}) {
         return diagnostics.baseUrl;
       };
     const prepared = await (deps.prepareChannel ?? prepareCliChannel)({ agentType: record.agentType, channelId: record.selectedChannelId,
-      homeDirectory: record.homeDirectory, installationRoot: record.installationRoot, baseEnv: deps.baseEnv ?? process.env,
+      ...terminalChannelPaths(record), baseEnv: deps.baseEnv ?? process.env,
       model: record.model, ...(record.effort ? { effort: record.effort } : {}), adapterConnection: connectRoute,
       ...(liveRoute || record.channelDiagnostics || replayRoute ? { routeConnection: connectRoute }
         : record.agentType === "antigravity" ? { redactionConnection: connectRoute } : {}),
@@ -4474,6 +5585,9 @@ export async function runOwnedTerminal(root, identity, deps = {}) {
         recoveryWatch = await (deps.watchCodexRecovery ?? watchCodexRecovery)({ ...current, root }, () => requestRecovery(true), deps);
         recoveryWatchedSession = recoveryWatch ? current.nativeSessionId : null;
       }
+      // Fast path on the native completion hint. The panel monitor covers
+      // missed events and older runners; both commit the same message ID.
+      if (eventTriggered) await alertCodexLimit(root, current, deps).catch(() => {});
       // Arm this owned CLI's guard before its first turn. A panel's sequential
       // scan, or an older installed panel, must not delay a known token throttle.
       if (current.recover) await deliverCodexRecovery(root, identity, eventTriggered ? { ...deps, pollMs: 0 } : recoveryDeps, current);
@@ -4484,7 +5598,8 @@ export async function runOwnedTerminal(root, identity, deps = {}) {
       try {
         // History/context I/O stays outside the activity lock. A short final
         // check below excludes a prompt or permission event that raced that read.
-        await (deps.confirmSessionRecovery ?? confirmSessionRecovery)(root, current, deps);
+        if (ownsLocalHandoff(current))
+          await (deps.confirmSessionRecovery ?? confirmSessionRecovery)(root, current, deps);
         record = await runnerUpdate(root, identity, deps, async value => {
           if (childEnded || !value.recover || !resourceMismatchRecoveryEnabled(value)
             || value.sessionRecovery?.requestId !== current.sessionRecovery.requestId
@@ -4499,12 +5614,14 @@ export async function runOwnedTerminal(root, identity, deps = {}) {
               fail("codex_session_recovery_changed", "The current activity or task changed.");
             const settings = effectiveRecoverySettings(value.recoverySettings, await readRecoveryPolicy(root),
               await recoveryChannel(root, { terminal: value }, deps), value.recoveryPolicyMemory).effective;
-            if (!recoveryRuleAllowed({ error: "invalidEncryptedContent", recovery: "new_session", category: "session" }, settings.errorRules)) {
+            const external = !ownsLocalHandoff(value) || !ownsLocalHandoff(current);
+            if (external || !recoveryRuleAllowed({ error: "invalidEncryptedContent", recovery: "new_session", category: "session" }, settings.errorRules)) {
+              const code = external ? "external_handoff" : "recovery_rule_disabled";
               value.history.push({ event: "session_recovery_cancelled", requestId: value.sessionRecovery.requestId,
-                runId: value.runId, at: now(deps), code: "recovery_rule_disabled" });
+                runId: value.runId, at: now(deps), code });
               value.sessionRecovery.state = "failed";
-              value.sessionRecovery.code = "recovery_rule_disabled";
-              Object.assign(value.codexRecovery, { state: "waiting_for_user", code: "recovery_rule_disabled", nextAttemptAt: null });
+              value.sessionRecovery.code = code;
+              Object.assign(value.codexRecovery, { state: "waiting_for_user", code, nextAttemptAt: null });
               return;
             }
             value.sessionRecovery.state = "stopping";
@@ -4552,7 +5669,7 @@ export async function runOwnedTerminal(root, identity, deps = {}) {
     // publish it to the tab just as it does to the panel.
     if (record.agentType === "claude" && nativeTabStartingTitle(record)) cliEnv.CLAUDE_CODE_DISABLE_TERMINAL_TITLE = "1";
     for (const key of ["KELIVO_BRIDGE_ROOT", "KELIVO_BRIDGE_PROJECT", "KELIVO_BRIDGE_AGENT_ID", "KELIVO_BRIDGE_TERMINAL_ID",
-      "KELIVO_BRIDGE_RUN_ID"]) delete cliEnv[key];
+      "KELIVO_BRIDGE_RUN_ID", "KELIVO_BRIDGE_CHILD_ID"]) delete cliEnv[key];
     // A Codex hook command carries no run ID, so its trusted hash survives a resume. This CLI
     // process keeps the run it was launched with; a later launch cannot relabel its callbacks.
     if (record.agentType === "codex") cliEnv.KELIVO_BRIDGE_RUN_ID = record.runId;
@@ -4589,20 +5706,31 @@ export async function runOwnedTerminal(root, identity, deps = {}) {
           }
         }
       }
+      const childEnv = record.mcpChildId ? { ...cliEnv, KELIVO_BRIDGE_CHILD_ID: record.mcpChildId } : cliEnv;
       if (record.agentType === "antigravity") {
+        if (record.mcpChildId) await writeAntigravityBridge(record, mcpConfig(root, record.project, record.agentId, record.id,
+          { runId: record.runId, mcpChildId: record.mcpChildId }));
         record = await runnerUpdate(root, identity, deps, value => {
           value.nativeProcessToken = randomUUID(); value.nativeProcessStartedAt = now(deps);
         }, false);
-        cliEnv.CLI_LINK_NATIVE_PROCESS_TOKEN = record.nativeProcessToken;
-        if (launchRecord.autoCompactTokens == null) delete cliEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
-        else cliEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE = String(launchRecord.autoCompactTokens);
+        childEnv.CLI_LINK_NATIVE_PROCESS_TOKEN = record.nativeProcessToken;
+        if (launchRecord.autoCompactTokens == null) delete childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+        else childEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE = String(launchRecord.autoCompactTokens);
       }
       let command = nativeCliCommand(launchRecord, prepared, deps);
-      let launchEnv = cliEnv;
+      let launchEnv = childEnv;
       if (record.agentType === "codex" && record.nativeControlEnabled === true) {
-        liveControl = await (deps.startLiveControl ?? startCodexLiveControl)(record, command, cliEnv, deps);
+        const seal = managedLaunchSeal(launchRecord, prepared, childEnv);
+        const attempt = record.handoffAttempt;
+        if (attempt?.state === "starting" && attempt.targetRunId === record.runId) {
+          const args = ["--model", record.model, ...cliPreferenceArgs("codex", record),
+            "-c", `approvals_reviewer=${JSON.stringify(attempt.approvalsReviewer)}`];
+          if (seal !== attempt.launchSeal || hash(args) !== attempt.preferenceHash || record.nativeSessionId || record.launchTaskId)
+            fail("native_control_changed", "Handoff launch settings changed.");
+        }
+        liveControl = await (deps.startLiveControl ?? startCodexLiveControl)(record, command, childEnv, deps);
         record = await runnerUpdate(root, identity, deps, value => {
-          value.nativeControl = liveControl.public;
+          value.nativeControl = { ...liveControl.public, launchSeal: seal };
           value.runnerCapabilities = [...new Set([...(value.runnerCapabilities ?? []), "turn_interrupt"])];
         }, false);
         command = liveControl.command; launchEnv = liveControl.env;
@@ -4700,7 +5828,7 @@ export async function runOwnedTerminal(root, identity, deps = {}) {
             await validateInitialTask(root, value, request, deps, null, true);
             await retainFreshNativePreferences(value, deps);
             value.launchTaskId = request.taskId;
-            value.cliPid = null; value.status = "starting";
+            prepareReplacementChild(value);
             request.state = "starting"; request.startedAt = now(deps);
             value.history.push({ event: "initial_task_starting", runId: value.runId, requestId: request.requestId, taskId: request.taskId, at: now(deps) });
           });
@@ -4714,18 +5842,20 @@ export async function runOwnedTerminal(root, identity, deps = {}) {
           if (change?.requestId !== restarting.requestId || change.state !== "stopping" || change.sessionId !== value.nativeSessionId)
             fail("compaction_change_changed", "The compaction request changed while its CLI stopped.");
           await retainFreshNativePreferences(value, deps);
-          value.cliPid = null; value.status = "starting";
+          prepareReplacementChild(value);
           Object.assign(change, { state: "starting", startedAt: now(deps) });
         });
         restarting = null;
         continue;
       }
       record = await runnerUpdate(root, identity, deps, value => {
+        if (!ownsLocalHandoff(value)) fail("external_handoff", "Check the external handoff before continuing.");
         if (!value.recover || !resourceMismatchRecoveryEnabled(value)
           || value.sessionRecovery?.requestId !== restarting || value.sessionRecovery.state !== "stopping")
           fail("codex_session_recovery_changed", "The recovery reservation changed after process exit.");
         value.previousNativeSessionIds = [...new Set([...(value.previousNativeSessionIds ?? []), value.nativeSessionId])];
-        value.nativeSessionId = null; value.nativeSessionSource = null; value.cliPid = null; value.status = "starting";
+        value.nativeSessionId = null; value.nativeSessionSource = null;
+        prepareReplacementChild(value);
         value.sessionRecovery.state = "starting"; value.sessionRecovery.startedAt = now(deps);
         value.history.push({ event: "session_recovery_started", at: now(deps), runId: value.runId,
           requestId: restarting, fromSessionId: value.sessionRecovery.fromSessionId });

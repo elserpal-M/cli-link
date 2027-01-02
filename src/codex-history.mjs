@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { resolveNativeExecutable } from "./cli-installation.mjs";
+import { terminalHomeLayout } from "./terminal-home.mjs";
 import { runProcess } from "./process-runner.mjs";
 import { controlledCodexRun } from "./codex-live-control.mjs";
 
@@ -13,13 +14,14 @@ const missing = error => error.code === "ENOENT" ? null : Promise.reject(error);
 // Only homes created for registered panel windows are eligible. A Desktop link
 // is context, never ownership of the Desktop conversation or its CODEX_HOME.
 async function ownedHome(record) {
-  if (!UUID.test(record.id) || !path.isAbsolute(record.installationRoot ?? "")) fail("invalid_session");
-  const expected = path.resolve(record.installationRoot, "homes", "terminals", record.id);
+  const layout = terminalHomeLayout(record);
+  if (!layout) fail("invalid_session");
+  const { expected } = layout;
   if (path.resolve(record.homeDirectory ?? "") !== expected) fail("invalid_session");
   const actual = await realpath(expected).catch(missing);
   if (!actual) return null;
-  const root = await realpath(record.installationRoot);
-  if (path.relative(path.join(root, "homes", "terminals", record.id), actual)) fail("invalid_session");
+  const root = layout.custom ? layout.root : await realpath(layout.root);
+  if (path.relative(path.join(root, layout.tail), actual)) fail("invalid_session");
   return actual;
 }
 

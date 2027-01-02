@@ -5,6 +5,7 @@ import { statSync } from "node:fs";
 import { mkdir, readFile, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 
 import { atomicWrite } from "./atomic-file.mjs";
 import { acquireDirectoryLock } from "./lock.mjs";
@@ -13,6 +14,7 @@ import { projectCheckpoint, projectProgress, projectTerminalOutput, redact } fro
 import { blockingClaims, buildTaskHandoff, observeExecution, observeTaskExecutions, taskInstructionRows } from "./handoff.mjs";
 import { assertWorkNotDeleted, retiredWorkIds } from "./work-delete-plan.mjs";
 import { parseWorkflowMetadataAsync, projectWorkflowMetadata } from "./workflow-metadata.mjs";
+import { findTaskHandoff, handoffBlocksRecovery, requiresHandoffReview, taskHandoffSummary } from "./codex-handoff-recovery.mjs";
 import { LARGE_WORKFLOW_BYTES, projectDir, projectId, entityId, validate, workflowFileInfo, workflowFileVersion,
   readCommittedBytes, decodeWorkflowState, releaseWorkflowContents } from "./workflow-snapshot.mjs";
 import { acknowledgedBy, automaticDeliveryAfter, matchingMessages, messageMatchesSession, recentDispatch,
@@ -1166,13 +1168,33 @@ export async function readTaskSnapshot(root, project, taskId, { committedOnly = 
   return { state, task };
 }
 
-function matchesTerminalTaskRun(task, terminalRun) {
+// A worker can be replaced within one attempt. Display may still identify
+// the claim, but controls must also verify the exact process pair below.
+export function matchesTerminalTaskAttempt(task, terminalRun) {
   const execution = task.execution, run = task.run;
   return Boolean(terminalRun && task.assignedAgentId === terminalRun.agentId
     && execution?.runtime === "external" && execution.agentId === terminalRun.agentId
     && execution.agentType === terminalRun.agentType && execution.attempt === task.attempts
     && run?.startedAt === execution.startedAt
-    && ["terminalId", "runId", "runnerPid", "workerPid"].every(key => run?.[key] === terminalRun[key]));
+    && run?.terminalId === terminalRun.terminalId && run?.runId === terminalRun.runId);
+}
+
+function matchesTerminalTaskRun(task, terminalRun) {
+  return matchesTerminalTaskAttempt(task, terminalRun)
+    && task.run?.runnerPid === terminalRun.runnerPid && task.run?.workerPid === terminalRun.workerPid;
+}
+
+// A continuation can keep the same agent, attempt and checkpoint. Bind all
+// native work updates to the active process pair inside the workflow write.
+function assertTerminalTaskOwner(task, agentId, terminalRun) {
+  if (!terminalRun) return;
+  const owned = task && agentId === terminalRun.agentId && matchesTerminalTaskRun(task, terminalRun);
+  if (owned && task.status === "blocked") {
+    throw Object.assign(new Error("This task is blocked. Read its handoff and use cli_link_continue_task to explicitly resume it in the current window; do not claim it again."), { code: "terminal_task_blocked" });
+  }
+  if (!owned || task.status !== "in_progress") {
+    throw Object.assign(new Error("This task is not owned by the current native terminal run. Read its current handoff before reporting a result."), { code: "terminal_task_not_owned" });
+  }
 }
 
 function pauseEvidence(state, task) {
@@ -1216,10 +1238,14 @@ async function inspectTaskContinuation(root, state, task, deps = {}) {
     const { withTerminalContinuationLock } = await import("./terminals.mjs");
     nativeRun = await withTerminalContinuationLock(root, task, deps);
   }
-  const resumeCurrentAttempt = task.status === "blocked" && matchesTerminalTaskRun(task, nativeRun)
+  const autoHandoff = task.execution?.agentType === "codex" && task.run?.terminalId
+    ? await taskHandoffSummary(root, task, deps.journalRoot) : undefined;
+  const reviewRequired = requiresHandoffReview(autoHandoff);
+  const resumeCurrentAttempt = !reviewRequired && task.status === "blocked" && matchesTerminalTaskRun(task, nativeRun)
     && observation.runner.alive === true && observation.worker.alive === true;
   let reason = null;
   if (!continuable) reason = "task_not_continuable";
+  else if (reviewRequired) reason = "handoff_review_required";
   else if (observation.state === "running" && !resumeCurrentAttempt) reason = "execution_running";
   else if (observation.state === "unknown") reason = "execution_unknown";
   else if (task.status === "in_progress" && observation.state !== "interrupted") reason = "task_not_continuable";
@@ -1250,7 +1276,7 @@ async function inspectTaskContinuation(root, state, task, deps = {}) {
   const options = { allowed: reason === null, reason, requiresAdditionalAttempt: !resumeCurrentAttempt && task.attempts >= task.maxAttempts, agents,
     ...(evidence ? { pauseEvidence: evidence } : {}),
     ...(resumeCurrentAttempt ? { resumeCurrentAttempt: true } : {}) };
-  return { options, observation };
+  return { options, observation, autoHandoff };
 }
 
 export async function getTaskContinuationOptions(root, project, taskId, deps = {}) {
@@ -1260,10 +1286,24 @@ export async function getTaskContinuationOptions(root, project, taskId, deps = {
 
 export async function getTaskHandoff(root, project, taskId, deps = {}) {
   const { state, task } = await readTaskSnapshot(root, project, taskId);
-  const { options, observation } = await inspectTaskContinuation(root, state, task, deps);
+  const { options, observation, autoHandoff } = await inspectTaskContinuation(root, state, task, deps);
   const current = ["awaiting_review", "completed", "blocked"].includes(task.status) && !task.resultHistory?.at(-1)?.superseded;
-  return buildTaskHandoff(task, { stateRevision: state.revision, continuation: options, observation,
+  const handoff = await buildTaskHandoff(task, { stateRevision: state.revision, continuation: options, observation,
     unconfirmed: current ? unconfirmedResultFields(task) : [] });
+  if (autoHandoff) {
+    // Observing processes and the workspace may have yielded to a task
+    // change, including a checkpoint that did not advance the revision.
+    const latest = await readTaskSnapshot(root, project, taskId, { committedOnly: true });
+    if (latest.state.revision !== state.revision && !isDeepStrictEqual(latest.task, task))
+      throw continuationError("task_revision_conflict", "The task changed during handoff inspection. Read it again.");
+    handoff.autoHandoff = autoHandoff;
+    handoff.requiresFullTaskBeforeAction = true;
+    if (options.reason === "handoff_review_required")
+      handoff.nextStep = autoHandoff.reason === "external_handoff"
+        ? "Check the external handoff and original claim before continuing. Do not resend or reclaim from the source process state."
+        : "Review the recorded handoff and current task before continuing. Do not resend or reclaim from the source process state.";
+  }
+  return handoff;
 }
 
 function checkpointRecord(task, content, { source, sequence, at }) {
@@ -1289,7 +1329,7 @@ function checkpointIsCurrent(task) {
     && task.checkpoint.execution.startedAt === task.execution?.startedAt;
 }
 
-export async function saveTaskCheckpoint(root, input) {
+export async function saveTaskCheckpoint(root, input, { terminalRun } = {}) {
   const project = projectId(input.project);
   const taskId = entityId(input.taskId, "taskId");
   const agentId = entityId(input.agentId, "agentId");
@@ -1298,6 +1338,7 @@ export async function saveTaskCheckpoint(root, input) {
   return withProjectLock(root, project, async () => {
     const taskPath = entityPath(root, project, "tasks", taskId);
     const task = await readJson(taskPath);
+    assertTerminalTaskOwner(task, agentId, terminalRun);
     if (!task || task.status !== "in_progress" || !matchesLease(task, input.expectedRevision)
       || task.attempts !== input.attempt || task.assignedAgentId !== agentId) throw new Error("Task checkpoint lease is stale");
     const sequence = checkpointIsCurrent(task) ? task.checkpoint.sequence + 1 : 1;
@@ -1435,6 +1476,7 @@ export async function addTaskInstruction(root, input) {
     if (instructions.length >= MAX_TASK_INSTRUCTIONS) throw new Error(`Task instruction limit reached (${MAX_TASK_INSTRUCTIONS}); create a new task`);
     const reopened = ["completed", "blocked", "awaiting_review"].includes(task.status);
     if (reopened) {
+      if (await handoffBlocksRecovery(root, task)) throw continuationError("handoff_review_required");
       if ((await observeExecution(task)).worker.alive) throw new Error("The previous worker process is still running");
       await invalidateDependentReview(root, task);
       rememberTaskResult(task, { superseded: true });
@@ -1478,7 +1520,7 @@ function markInstructionsReceived(task, instructions, receivedAt) {
   }
 }
 
-export async function receiveTaskInstructions(root, input) {
+export async function receiveTaskInstructions(root, input, { terminalRun } = {}) {
   const project = projectId(input.project);
   const taskId = entityId(input.taskId, "taskId");
   const agentId = entityId(input.agentId, "agentId");
@@ -1493,6 +1535,7 @@ export async function receiveTaskInstructions(root, input) {
   return withProjectLock(root, project, async () => {
     const taskPath = entityPath(root, project, "tasks", taskId);
     const task = await readJson(taskPath);
+    assertTerminalTaskOwner(task, agentId, terminalRun);
     if (!task) throw new Error(`Task ${taskId} does not exist`);
     if (task.revision !== input.expectedRevision) throw new Error(`Task revision conflict: expected ${input.expectedRevision}, current ${task.revision}`);
     if (task.status !== "in_progress" || task.assignedAgentId !== agentId || task.execution?.agentId !== agentId) {
@@ -1737,7 +1780,8 @@ export async function resumeTerminalTaskRun(root, input, processObservationDeps 
       || !previous || !next || next.terminalId !== previous.terminalId || next.runId === previous.runId
       || ![next.runnerPid, next.workerPid].every(pid => Number.isInteger(pid) && pid > 0)
       || ["terminalId", "runId", "runnerPid", "workerPid", "startedAt"].some(key => task.run?.[key] !== previous[key])
-      || (await observeExecution(task, processObservationDeps)).state !== "interrupted" || await workflowBusy(root, task, processObservationDeps)) {
+      || (await observeExecution(task, processObservationDeps)).state !== "interrupted"
+      || await handoffBlocksRecovery(root, task, processObservationDeps.journalRoot) || await workflowBusy(root, task, processObservationDeps)) {
       throw Object.assign(new Error("The stopped native task lease changed before its restart."), { code: "codex_session_recovery_changed" });
     }
     const at = new Date().toISOString();
@@ -1905,13 +1949,7 @@ export async function updateTask(root, input, { terminalRun = null, nativeDispat
     // Check inside the same workflow lock as the write. The caller keeps the
     // native launch lock, so a restarted window cannot inherit an older claim.
     if (terminalRun) {
-      const owned = input.agentId === terminalRun.agentId && matchesTerminalTaskRun(task, terminalRun);
-      if (owned && task.status === "blocked") {
-        throw Object.assign(new Error("This task is blocked. Read its handoff and use cli_link_continue_task to explicitly resume it in the current window; do not claim it again."), { code: "terminal_task_blocked" });
-      }
-      if (task.status !== "in_progress" || !owned) {
-        throw Object.assign(new Error("This task is not owned by the current native terminal run. Read its current handoff before reporting a result."), { code: "terminal_task_not_owned" });
-      }
+      assertTerminalTaskOwner(task, input.agentId, terminalRun);
       if (input.status === "awaiting_review") {
         throw Object.assign(new Error('Report successful native work with status="completed", preserving this claim and attempt. CLI Link records awaiting_review/checks_pending when the controller must settle configured checks.'), { code: "terminal_task_scope" });
       }
@@ -1972,6 +2010,12 @@ export async function updateTask(root, input, { terminalRun = null, nativeDispat
     const settling = !deferred && terminalRun && requestedStatus === "completed" && task.kind !== "review" && (task.checks ?? []).length > 0;
     if (settling) requestedStatus = "awaiting_review";
     const nextStatus = deferred ? (task.attempts < task.maxAttempts ? "pending" : "blocked") : requestedStatus;
+    // An instruction, reset or blocked report must not discard the identity
+    // needed to find a possible successor on the next continuation check.
+    const changesOwner = input.agentId !== undefined && input.agentId !== task.assignedAgentId;
+    const guardLease = (nextStatus === "pending" || nextStatus === "blocked" && (changesOwner || input.finishedRunnerPid !== undefined))
+      && await handoffBlocksRecovery(root, task, processObservationDeps.journalRoot);
+    if (guardLease && (nextStatus === "pending" || changesOwner)) throw continuationError("handoff_review_required");
     const previousTarget = task.targetAgentId;
     const reassigned = input.targetAgentId !== undefined && input.targetAgentId !== previousTarget;
     if (input.targetAgentId !== undefined) {
@@ -2015,7 +2059,7 @@ export async function updateTask(root, input, { terminalRun = null, nativeDispat
     // Cancellation does not terminate a worker. Retain its lease so deletion
     // and other management operations can still check the real processes.
     if ((!checksPending && !["in_progress", "blocked", "cancelled"].includes(nextStatus))
-      || (input.finishedRunnerPid !== undefined && !(await observeExecution(task, processObservationDeps)).worker.alive)) task.run = null;
+      || (!guardLease && input.finishedRunnerPid !== undefined && !(await observeExecution(task, processObservationDeps)).worker.alive)) task.run = null;
     if (agentId) task.assignedAgentId = agentId;
     if (nextStatus === "pending") task.assignedAgentId = null;
     if (input.nextAttemptAt !== undefined) task.nextAttemptAt = input.nextAttemptAt;
@@ -2168,7 +2212,7 @@ export async function updateTask(root, input, { terminalRun = null, nativeDispat
   });
 }
 
-async function appendMessage(root, input) {
+async function appendMessage(root, input, id = newId("message")) {
   const project = projectId(input.project);
   const state = transaction.getStore().state;
   assertWorkNotDeleted(state, "taskIds", [input.taskId]);
@@ -2182,7 +2226,7 @@ async function appendMessage(root, input) {
   if (!MESSAGE_KINDS.includes(input.kind ?? "status")) throw new Error("Unsupported message kind");
   const message = {
     schemaVersion: 1,
-    id: newId("message"),
+    id,
     project,
     taskId,
     fromAgentId,
@@ -2244,6 +2288,90 @@ async function notifyTask(root, task, event) {
 
 export async function sendMessage(root, input) {
   return withProjectLock(root, input.project, () => appendMessage(root, input));
+}
+
+// Only a durable native delivery to this exact replacement may move the
+// existing lease. This is not a general-purpose resume or recovery override.
+export async function bindDeliveredHandoff(root, bound, target) {
+  return withProjectLock(root, bound.project, async () => {
+    const file = entityPath(root, bound.project, "tasks", bound.claimId);
+    const task = await readJson(file);
+    if (!task || task.status !== "in_progress" || task.revision !== bound.claimRevision || task.attempts !== bound.claimAttempt
+      || task.assignedAgentId !== bound.agentId || task.execution?.startedAt !== bound.claimStartedAt
+      || task.run?.runId !== bound.runId || task.run.terminalId !== bound.terminalId
+      || task.run.runnerPid !== bound.runnerPid || task.run.workerPid !== bound.workerPid) return false;
+    const saved = await findTaskHandoff(root, task);
+    const receipt = saved?.receipt;
+    if (saved?.summary?.recordedDelivery !== "confirmed" || saved.summary.reason || receipt.proof !== "first_message"
+      || receipt.promptKind !== "task_v1" || !["inProgress", "completed"].includes(receipt.firstTurnAtReadback)
+      || receipt.sourceSessionId !== bound.sessionId || receipt.sourceTurnId !== bound.turnId
+      || receipt.targetSessionId !== target.nativeSessionId || receipt.targetRunId !== target.runId
+      || receipt.targetControlPid !== target.cliPid || receipt.targetControlId !== target.nativeControl?.id
+      || target.id !== bound.terminalId || target.agentId !== bound.agentId || target.runId === bound.runId
+      || !Number.isSafeInteger(target.runnerPid) || target.runnerPid < 1) return false;
+    const at = new Date().toISOString();
+    (task.nativeRunHistory ??= []).push({ ...task.run, resumedAt: at, handoffRequestId: receipt.requestId });
+    task.run = { ...task.run, runId: target.runId, runnerPid: target.runnerPid, workerPid: target.cliPid,
+      runnerRecordedAt: at, workerRecordedAt: at, workerRole: "model" };
+    task.revision++;
+    task.routingRevisions = 0;
+    task.updatedAt = at;
+    await writeJson(file, task);
+    return true;
+  }, { skipCommit: changed => !changed });
+}
+
+export async function notifyCodexHandoff(root, record, attempt) {
+  const { project, agentId, id: terminalId } = record;
+  const id = "message-" + createHash("sha256").update(JSON.stringify(["auto-handoff", terminalId, attempt.sessionId])).digest("hex");
+  return withProjectLock(root, project, async state => {
+    if (state.messages.some(row => row.id === id) || retiredWorkIds(state, "messageIds").has(id)) return "duplicate";
+    const task = state.tasks.find(row => row.id === attempt.claimId && row.attempts === attempt.claimAttempt
+      && row.execution?.agentId === agentId && row.execution.startedAt === attempt.claimStartedAt);
+    const toAgentId = [task?.replyToAgentId, record.createdByAgentId].find(value =>
+      typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,95}$/i.test(value) && value.toLowerCase() !== agentId.toLowerCase());
+    if (!toAgentId) return "unaddressed";
+    const outcome = ["confirmed", "queued", "blocked", "failed"].includes(attempt.outcome) ? attempt.outcome : "uncertain";
+    const body = ["Codex auto-handoff: " + outcome + ".", "terminalId=" + terminalId,
+      attempt.started ? "New session started." : "New session not confirmed.",
+      attempt.review ? "Review required. No automatic retry; do not resend." : "Native delivery confirmed. Do not resend."].join(" ");
+    await appendMessage(root, { project, fromAgentId: agentId, toAgentId, taskId: task?.id, kind: "status", body }, id);
+    return "sent";
+  }, { skipCommit: result => result !== "sent" });
+}
+
+// The message ID is the durable receipt. Resolve routing and append in the
+// same transaction as sendMessage: concurrent hosts, restarts, ACKs and even
+// work deletion cannot resend the same stop. No terminal generation changes.
+export async function notifyCodexLimit(root, record, end, metrics, isCurrent) {
+  const { project, agentId, id: terminalId, runId, nativeSessionId } = record;
+  const key = createHash("sha256").update(JSON.stringify([terminalId, runId, nativeSessionId, end.id, end.limit.ruleId])).digest("hex");
+  const id = "message-" + key;
+  return withProjectLock(root, project, async state => {
+    if (state.messages.some(row => row.id === id) || retiredWorkIds(state, "messageIds").has(id)) return "duplicate";
+    const claims = state.tasks.filter(task => task.status === "in_progress" && matchesTerminalTaskAttempt(task,
+      { agentId, agentType: "codex", terminalId, runId }));
+    if (claims.length > 1) return "ambiguous";
+    const [claim] = claims;
+    const launch = record.launchTaskId && state.tasks.find(task => task.id === record.launchTaskId && task.targetAgentId === agentId);
+    const toAgentId = [claim?.replyToAgentId, record.createdByAgentId, launch?.replyToAgentId].find(value =>
+      typeof value === "string" && /^[a-z0-9][a-z0-9._-]{0,95}$/i.test(value) && value.toLowerCase() !== agentId.toLowerCase());
+    if (!toAgentId) return "unaddressed";
+    if (!await isCurrent()) return "changed";
+    // Never interpolate a provider error, transcript or diagnostic field.
+    const category = end.limit.category;
+    const reason = category === "compaction_unsupported" ? "Context compaction is unsupported."
+      : category === "context_limit" ? "Context window exhausted." : "Session turn/call limit reached.";
+    const title = redact(record.title ?? "Codex CLI").replace(/\b(?:[a-z]+:\/\/|www\.)\S+/gi, "[link]")
+      .replace(/\b(?:token|authorization)\s*[:=]\s*\S+/gi, "[redacted]").replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 160);
+    const body = ["Codex stopped: " + category + ". " + reason, title + " (terminalId=" + terminalId + ")",
+      "project=" + project, claim && "taskId=" + claim.id, "runId=" + runId, "nativeSessionId=" + nativeSessionId,
+      metrics.sessionId === nativeSessionId && metrics.turnsConfidence && "completedTurns=" + metrics.turns,
+      metrics.lastInputTokens != null && "lastInputTokens=" + metrics.lastInputTokens,
+      "Open a fresh continuation window or trigger handoff; safe close is ready."].filter(Boolean).join("\n");
+    await appendMessage(root, { project, fromAgentId: agentId, toAgentId, taskId: claim?.id, kind: "status", body }, id);
+    return "sent";
+  }, { skipCommit: result => result !== "sent" });
 }
 
 // Both existing and newly connected Desktop chats consume the same addressed

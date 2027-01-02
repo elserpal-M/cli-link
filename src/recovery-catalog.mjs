@@ -48,6 +48,37 @@ export function readDesktopThreadLifecycle(threadId, options = {}) {
   finally { reader.close(); }
 }
 
+// Display only. One read-only connection per profile per listing, never on the guard
+// heartbeat. A missing/older index says nothing about the Goal or the thread.
+export function addBlockedDesktopGoals(targets) {
+  const profiles = new Map();
+  try {
+    for (const { desktopHome, session, failure } of targets) {
+      if (!path.isAbsolute(desktopHome ?? "") || !UUID.test(session.sessionId)) continue;
+      let index = profiles.get(desktopHome);
+      if (!index) {
+        index = {};
+        profiles.set(desktopHome, index);
+        try {
+          index.db = new DatabaseSync(path.join(desktopHome, "goals_1.sqlite"), { readOnly: true });
+          index.lookup = index.db.prepare("SELECT updated_at_ms FROM thread_goals WHERE thread_id = ? AND status = 'blocked'");
+        } catch { continue; }
+      }
+      if (!index.lookup) continue;
+      let goal;
+      try { goal = index.lookup.get(session.sessionId); } catch { continue; }
+      if (!goal) continue;
+      session.goalStatus = "blocked";
+      // Native turn summaries round to seconds. Do not assign an old refusal
+      // to a later block, even if it is the last error the guard has seen.
+      if (failure?.failureKind === "policy_rejection" && Number.isSafeInteger(failure.policyAtMs)
+        && Number.isSafeInteger(goal.updated_at_ms) && goal.updated_at_ms > 0
+        && Math.floor(failure.policyAtMs / 1000) === Math.floor(goal.updated_at_ms / 1000))
+        session.goalReason = "policy_rejection";
+    }
+  } finally { for (const index of profiles.values()) index.db?.close(); }
+}
+
 export function createDesktopSubagentParentReader(deps = {}) {
   const desktopHome = deps.desktopHome ?? path.join(home(deps), ".codex");
   let db, statement, initialized = false;

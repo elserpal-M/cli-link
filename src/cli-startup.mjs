@@ -4,6 +4,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { parse, stringify } from "smol-toml";
 import { atomicWrite } from "./atomic-file.mjs";
+import { terminalHomeLayout } from "./terminal-home.mjs";
 
 const flags = ["trustWorkspace", "skipWelcome", "useWindowsSandbox", "confirmFullAccess"];
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -78,8 +79,10 @@ export async function prepareCliStartup(record, deps = {}) {
   if (choices.mode === "manual") return { mode: "manual", applied: [] };
   const platform = deps.platform ?? process.platform;
   const home = path.resolve(record.homeDirectory);
-  const expected = path.resolve(record.installationRoot, "homes", "terminals", record.id);
-  const physical = path.join(await realpath(record.installationRoot), "homes", "terminals", record.id);
+  const layout = terminalHomeLayout(record);
+  if (!layout) throw configurationError();
+  const { expected, root, tail, custom } = layout;
+  const physical = custom ? expected : path.join(await realpath(root), tail);
   const normalize = value => platform === "win32" ? value.toLowerCase() : value;
   if (normalize(home) !== normalize(expected) || normalize(await realpath(home)) !== normalize(physical)) throw configurationError();
   const applied = [];

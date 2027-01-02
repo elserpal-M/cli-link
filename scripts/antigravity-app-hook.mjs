@@ -23,7 +23,8 @@ async function handleEvent(options, event) {
   if (!binding) throw new Error("inbox_disabled");
   if (!binding.enabled || !binding.autoReceive && !binding.autoWake && !binding.recover) throw new Error("inbox_disabled");
   const { deliverAntigravityAppHook, observeAntigravityAppHook } = await import("../src/antigravity-app.mjs");
-  await observeAntigravityAppHook(options.root, { project: options.project, conversationId: event.conversationId }, options.event, event);
+  const observation = await observeAntigravityAppHook(options.root, { project: options.project, conversationId: event.conversationId }, options.event, event);
+  if (observation?.state === "ignored") return;
   if (!binding.autoReceive) throw new Error("inbox_disabled");
   await deliverAntigravityAppHook(options.root, { project: options.project, conversationId: event.conversationId }, options.event, event, {
     emit: output => new Promise((resolve, reject) => {

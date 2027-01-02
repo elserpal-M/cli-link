@@ -1,5 +1,5 @@
 import { request, setCliChannel, createTerminal, openTerminal, closeTerminal, configureTerminal, configureTerminalNativeContact, manageTerminalSession, pickDirectory, linkTerminalDesktop, queueTerminalDesktop, readTerminalDiagnostics, readTerminalModels, setRecoverySessions } from "/client.js";
-import { createDiagnosticRecords } from "/channel-diagnostics.js";
+import { createDiagnosticRecords, createHandoffCheck } from "/channel-diagnostics.js";
 import { completeKeys, insertKey, isArchived, latest, mergeVisibleOrder, moveKey, sortEntries, sortMode } from "/panel-order.js";
 import { attachReorderDrag } from "/panel-drag.js";
 import { createSessionHistory, showSessionDeleteDialog } from "/session-history.js";
@@ -267,6 +267,7 @@ export function createCliControls({ t, isReadOnly, panel, openWork, openRecovery
   // The topbar client. The first list read already asks for this client only.
   let clientFilter = ["claude", "codex", "antigravity", "antigravity-app", "desktop", "gemini-web"].includes(initialClient) ? initialClient : "all";
   let selectedCard = null;
+  let handoffCheck;
   let selectedTab = "overview";
   let returnFocus = null;
   let restoreSheetFocus = true;
@@ -317,6 +318,7 @@ export function createCliControls({ t, isReadOnly, panel, openWork, openRecovery
     if (sheet.open) return;
     if (sheet.dataset.detailReplacing === "true") restoreSheetFocus = false;
     const closing = selectedCard;
+    handoffCheck?.show(null);
     selectedCard?.history?.release();
     selectedCard = null;
     sheetBody.replaceChildren();
@@ -530,6 +532,11 @@ export function createCliControls({ t, isReadOnly, panel, openWork, openRecovery
     paintOverview(card);
     if (card.record.kind === "background" || selectedTab === "diagnostics" && !diagnosticsClient(card.record.agentType)) selectedTab = "overview";
     card.diagnostics.translate();
+    if (selectedTab === "diagnostics" && card.record.agentType === "codex") {
+      handoffCheck ??= createHandoffCheck({ t, isReadOnly, refresh: () => loadTerminals() });
+      if (handoffCheck.element.parentElement !== card.sections.diagnostics) card.sections.diagnostics.prepend(handoffCheck.element);
+      handoffCheck.show(card.record);
+    } else handoffCheck?.show(null);
     sheetOpen.textContent = card.button.textContent;
     sheetOpen.hidden = card.button.hidden || selectedTab === "overview";
     sheetOpen.disabled = card.button.disabled;

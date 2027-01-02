@@ -290,6 +290,10 @@ async function nativeSetup(t) {
 test("each native coordinator forwards only that client's saved startup choices", async t => {
   for (const agentType of ["claude", "codex"]) {
     const f = await nativeSetup(t);
+    const profile = path.join(f.root, "local-profile"), parent = path.join(f.root, "private-homes");
+    f.deps.baseEnv.LOCALAPPDATA = profile;
+    await mkdir(parent); await mkdir(path.join(profile, "CLI-Link"), { recursive: true });
+    await writeFile(path.join(profile, "CLI-Link", "terminal-homes.json"), JSON.stringify({ schemaVersion: 1, roots: { [f.root]: parent } }));
     await setAgentStatus(f.root, { project: "demo", agentId: agentType, status: "available" });
     await f.task({ targetAgentId: agentType });
     const nativeClaudeStartup = { mode: "saved", trustWorkspace: true, skipWelcome: true };
@@ -298,6 +302,7 @@ test("each native coordinator forwards only that client's saved startup choices"
       nativeClaudeStartup, nativeCodexStartup }, f.deps);
     assert.equal(result.action, "opened_native");
     assert.equal(f.launches.length, 1);
+    assert.equal(f.launches[0].homeDirectory, path.join(parent, f.launches[0].id));
     assert.deepEqual(f.launches[0].startup, { mode: "saved", trustWorkspace: agentType === "claude",
       skipWelcome: agentType === "claude", useWindowsSandbox: agentType === "codex", confirmFullAccess: false });
   }

@@ -40,6 +40,26 @@ test("metadata keeps routing, pending input and state while releasing each saved
   assert.equal(state.tasks[0].goal, "PRIVATE_GOAL");
 });
 
+test("metadata binds the checkpoint sequence to this attempt without retaining its contents", () => {
+  const state = fixture(), task = state.tasks[0];
+  task.assignedAgentId = "worker";
+  Object.assign(task.execution, { startedAt: "2026-01-01T00:00:00Z", agentType: "codex", runtime: "external" });
+  Object.assign(task.checkpoint, { attempt: 1, agentId: "worker", execution: { ...task.execution }, sequence: 7 });
+  const check = sequence => {
+    const projection = parseWorkflowMetadata(Buffer.from(JSON.stringify(state)));
+    assert.deepEqual(projection, projectWorkflowMetadata(state));
+    assert.equal(projection.tasks[0].checkpointSequence, sequence);
+    assert.doesNotMatch(JSON.stringify(projection), /PRIVATE/);
+  };
+  check(7);
+  task.checkpoint.execution.agentId = "other";
+  check(0);
+  task.checkpoint.attempt = 0;
+  check(null);
+  delete task.checkpoint;
+  check(undefined);
+});
+
 test("record splitting agrees with native JSON for whitespace, escapes, nested values and key order", () => {
   const values = ["", "\\", '\"', 'x\\\\\\\"y', "{}[],:", "中文😀", "\ud800", "\n\r\t\b\f\0", null, false, 0, -0, 1e-9,
     [1, { a: [true, null, "nested"] }]];

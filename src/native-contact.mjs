@@ -3,6 +3,7 @@ import * as filesystem from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { resolveClaudeConfigDirectory } from "./claude-history.mjs";
+import { terminalHomeLayout } from "./terminal-home.mjs";
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -49,15 +50,16 @@ async function futureDirectory(directory, io) {
 
 async function readSnapshot(record, deps) {
   if (!supported(record)) fail("native_contact_unsupported");
-  if (!path.isAbsolute(record.installationRoot ?? "") || !path.isAbsolute(record.homeDirectory ?? ""))
-    fail("native_contact_path_conflict");
-  const homeDirectory = path.resolve(record.installationRoot, "homes", "terminals", record.id);
+  const layout = terminalHomeLayout(record);
+  if (!layout || !path.isAbsolute(record.homeDirectory ?? "")) fail("native_contact_path_conflict");
+  const homeDirectory = layout.expected;
   if (!samePath(homeDirectory, path.resolve(record.homeDirectory))) fail("native_contact_path_conflict");
   const io = ioFor(deps);
   const [root, home, homeInfo] = await Promise.all([
-    futureDirectory(path.resolve(record.installationRoot), io), futureDirectory(homeDirectory, io), info(homeDirectory, io),
+    futureDirectory(layout.root, io), futureDirectory(homeDirectory, io), info(homeDirectory, io),
   ]);
-  if (!samePath(home.path, path.join(root.path, "homes", "terminals", record.id))
+  if (!samePath(home.path, path.join(root.path, layout.tail))
+    || layout.custom && (!samePath(root.path, layout.root) || !(await info(layout.root, io))?.isDirectory())
     || homeInfo && (!homeInfo.isDirectory() || homeInfo.isSymbolicLink())) fail("native_contact_path_conflict");
   const configDirectory = await resolveClaudeConfigDirectory({
     userHomeDirectory: (deps.baseEnv ?? process.env).USERPROFILE || os.homedir(),

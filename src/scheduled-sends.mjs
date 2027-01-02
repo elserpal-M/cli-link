@@ -10,27 +10,12 @@ import { startupChoices } from "./cli-startup.mjs";
 
 const projectPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const idPattern = /^[a-z0-9][a-z0-9._-]{0,95}$/i;
-const scheduleStatuses = new Set(["scheduled", "dispatching", "sent", "failed", "uncertain", "cancelled"]);
 export class ScheduledSendError extends Error {
   constructor(code) { super(code); this.name = "ScheduledSendError"; this.code = code; }
 }
 const fail = code => { throw new ScheduledSendError(code); };
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const time = deps => (deps.now ?? Date.now)();
-function validPersistedRecord(record, project, scheduleSendSchema) {
-  if (!record || typeof record !== "object" || Array.isArray(record) || record.schemaVersion !== 1
-    || typeof record.id !== "string" || !idPattern.test(record.id)
-    || typeof record.project !== "string" || record.project !== project
-    || typeof record.requestId !== "string" || typeof record.title !== "string"
-    || typeof record.scheduledAt !== "string" || typeof record.fromAgentId !== "string"
-    || typeof record.fingerprint !== "string" || !scheduleStatuses.has(record.status)
-    || !Number.isSafeInteger(record.revision) || record.revision < 1
-    || typeof record.createdAt !== "string" || typeof record.updatedAt !== "string"
-    || typeof record.terminalId !== "string") return false;
-  if (!scheduleSendSchema.safeParse({ project: record.project, requestId: record.requestId, title: record.title,
-    scheduledAt: record.scheduledAt, fromAgentId: record.fromAgentId, action: record.action }).success) return false;
-  return record.action.type !== "task" || typeof record.taskId === "string";
-}
 function directory(root, project) {
   if (!projectPattern.test(project ?? "")) fail("invalid_schedule_request");
   return path.resolve(root, ".runtime", "scheduled-sends", project);
@@ -44,13 +29,8 @@ async function readRecords(root, project) {
   catch { fail("schedule_state_corrupt"); }
   if (!Array.isArray(records)) fail("schedule_state_corrupt");
   if (!records.length) return records;
-  const { scheduleSendSchema } = await import("./scheduled-send-schema.mjs");
-  const ids = new Set(), requestIds = new Set();
-  for (const record of records) {
-    if (!validPersistedRecord(record, project, scheduleSendSchema) || ids.has(record.id) || requestIds.has(record.requestId))
-      fail("schedule_state_corrupt");
-    ids.add(record.id); requestIds.add(record.requestId);
-  }
+  const { validPersistedScheduledSends } = await import("./scheduled-send-schema.mjs");
+  if (!validPersistedScheduledSends(records, project)) fail("schedule_state_corrupt");
   return records;
 }
 async function locked(root, project, operation) {
@@ -94,7 +74,10 @@ export async function scheduleSend(root, input, deps = {}) {
   return locked(root, value.project, async (records, save) => {
     const previous = records.find(record => record.requestId === value.requestId);
     if (previous) {
-      if (previous.fingerprint !== fingerprint) fail("schedule_request_conflict");
+      // Only the saved receipt can select the original project's fingerprint.
+      const retryFingerprint = previous.fingerprintProject === undefined ? fingerprint
+        : digest({ ...value, project: previous.fingerprintProject });
+      if (previous.fingerprint !== retryFingerprint) fail("schedule_request_conflict");
       return { schedule: summary(previous), duplicate: true };
     }
     if (Date.parse(value.scheduledAt) <= time(deps)) fail("schedule_time_not_future");

@@ -29,6 +29,10 @@ test("a Codex shell helper uses only its own current run and home", async t => {
   await assert.rejects(get({ ...env, KELIVO_BRIDGE_RUN_ID: randomUUID() }), /native_tool_stale_run/);
   await assert.rejects(get({ ...env, CODEX_HOME: path.join(root, "other") }), /native_tool_stale_run/);
   await assert.rejects(get(env, { project: "other" }), /native_tool_wrong_project/);
+  const mcpChildId = randomUUID();
+  await writeFile(path.join(registry, terminalId + ".json"), JSON.stringify({ ...record, mcpChildId }));
+  await assert.rejects(get(env), /native_tool_stale_run/);
+  assert.equal((await get({ ...env, KELIVO_BRIDGE_CHILD_ID: mcpChildId })).result.result.id, "one");
   await writeFile(path.join(registry, terminalId + ".json"), JSON.stringify({ ...record, status: "exited" }));
   await assert.rejects(get(env), error => error.code === "terminal_execution_unconfirmed");
 });
@@ -63,6 +67,12 @@ test("native fallback reads the same task and schema while retaining stale revis
   assert.ok(catalog.result.tools.every(name => typeof name === "string" && name.startsWith("cli_link_")));
   assert.deepEqual(Object.keys(catalog.result), ["tools"]);
   await assert.rejects(callNativeTool("--list", {}, { env: { ...env, CLI_LINK_NATIVE_RUN_ID: randomUUID() } }), /native_tool_stale_run/);
+  const nextFile = path.join(directory, "reload.json"), replacement = structuredClone(config);
+  const childId = replacement.mcpServers.cli_link.env.KELIVO_BRIDGE_CHILD_ID = randomUUID();
+  await writeFile(nextFile, JSON.stringify(replacement));
+  const oldShell = { ...env, CLI_LINK_NATIVE_MCP_CONFIG: nextFile };
+  await assert.rejects(callNativeTool("--list", {}, { env: oldShell }), /native_tool_stale_run/);
+  assert.equal((await callNativeTool("--list", {}, { env: { ...oldShell, KELIVO_BRIDGE_CHILD_ID: childId } })).isError, false);
   const schema = await callNativeTool("cli_link_claim_task", {}, { env, schema: true });
   assert.ok(schema.result.inputSchema.properties.expectedRevision);
   assert.equal(schema.result.name, "cli_link_claim_task");

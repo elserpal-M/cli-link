@@ -8,11 +8,8 @@ import { listCodexHistory, listCodexSessions } from "./codex-history.mjs";
 import { inspectClaudeHistorySession, listClaudeHistory, resolveClaudeConfigDirectory } from "./claude-history.mjs";
 import { terminalSessionSources, manageTerminalSession } from "./terminals.mjs";
 import { readSessionPreview } from "./session-preview.mjs";
+import { conversationOperationFingerprint, KEY, PROJECT, REQUEST, UUID } from "./conversation-operation-schema.mjs";
 
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const KEY = /^[0-9a-f]{64}$/;
-const REQUEST = /^[a-z0-9][a-z0-9._-]{0,79}$/i;
-const PROJECT = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
 const keysOnly = (value, keys) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
@@ -204,16 +201,10 @@ export async function readConversationOperation(root, requestId) {
 // A fixed batch is a sequence of existing single-session operations. Persist each
 // exact invocation before sending it, so retries never choose new rows or versions.
 export async function manageConversations(root, input, deps = {}) {
-  if (!keysOnly(input, ["requestId", "action", "targets", "confirmation"]) || !REQUEST.test(input.requestId ?? "")
-    || !["archive", "restore", "delete"].includes(input.action) || !Array.isArray(input.targets)
-    || input.targets.length < 1 || input.targets.length > 50) fail("invalid_session_catalog", 400);
+  if (!keysOnly(input, ["requestId", "action", "targets", "confirmation"])) fail("invalid_session_catalog", 400);
+  const fingerprint = conversationOperationFingerprint(input);
+  if (!fingerprint) fail("invalid_session_catalog", 400);
   if (input.action === "delete" && input.confirmation !== "DELETE_CONVERSATIONS") fail("delete_confirmation_required", 400);
-  for (const target of input.targets) if (!keysOnly(target, ["key", "sessionId", "version", "project", "terminalId", "expectedRevision"])
-    || !KEY.test(target.key ?? "") || !UUID.test(target.sessionId ?? "") || !UUID.test(target.terminalId ?? "")
-    || !PROJECT.test(target.project ?? "") || typeof target.version !== "string" || !target.version || target.version.length > 200
-    || !Number.isInteger(target.expectedRevision) || target.expectedRevision < 1) fail("invalid_session_catalog", 400);
-  if (new Set(input.targets.map(target => target.key)).size !== input.targets.length) fail("invalid_session_catalog", 400);
-  const fingerprint = hash({ action: input.action, targets: input.targets });
   await mkdir(receiptDirectory(root), { recursive: true });
   const release = await acquireDirectoryLock(path.join(receiptDirectory(root), ".lock"));
   try {

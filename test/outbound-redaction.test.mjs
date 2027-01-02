@@ -207,6 +207,30 @@ test("channel diagnostics local proxy redacts outbound requests when enabled, fa
   assert.ok(!disk.includes(key));
 });
 
+test("outbound auth fields use a plain marker and keep surrounding tool output intact", () => {
+  const redactor = createOutboundRedactor();
+  const input = [
+    { type: "function_call_output", call_id: "a", output: "{'Authorization':'Test local-synthetic', 'safe':42}" },
+    { type: "function_call_output", call_id: "b", output: JSON.stringify({
+      headers: { "Proxy-Authorization": "Basic YQ==", authorization: "Test other-demo", accept: "*/*" }, next_page_token: "keep",
+    }) },
+    { type: "message", role: "user", content: "b'\\r\\nauthorization:' and 'Bearer tiny'" },
+  ];
+  const original = structuredClone(input);
+  const result = redactor.redactRequest({ input }, "responses");
+  assert.equal(result.redactions, 5);
+  assert.deepEqual(input, original);
+  assert.equal(result.request.input[0].output, "{'Authorization':'[REDACTED]', 'safe':42}");
+  assert.deepEqual(JSON.parse(result.request.input[1].output), {
+    headers: { "Proxy-Authorization": "[REDACTED]", authorization: "[REDACTED]", accept: "*/*" }, next_page_token: "keep",
+  });
+  assert.match(result.request.input[2].content, /^b'\\r\\n\[REDACTED\]' and '\[REDACTED_KEY_[a-f0-9]{8}\]'$/);
+  const repeat = redactor.redactRequest(result.request, "responses");
+  assert.equal(repeat.changed, false);
+  assert.equal(repeat.redactions, 0);
+  assert.deepEqual(repeat.request, result.request);
+});
+
 test("outbound redactor keeps ordinary code snippets intact while scrubbing embedded credentials", () => {
   const redactor = createOutboundRedactor();
   const key = makeSampleKey();

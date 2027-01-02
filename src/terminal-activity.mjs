@@ -6,7 +6,8 @@ import { acquireDirectoryLock, isProcessAlive } from "./lock.mjs";
 import { atomicWrite } from "./atomic-file.mjs";
 import { requireHookTime } from "./hook-budget.mjs";
 import { automaticDeliveryAfter } from "./workflow-messages.mjs";
-import { observeTerminalEvent as observeActivity, activityLockPath,
+import { blockedHandoffForRun } from "./codex-handoff-recovery.mjs";
+import { observeTerminalEvent as observeActivity, activityLockPath, activityVersion,
   UUID, ID, TOOL, phases, events, codexEvents, notificationTypes, supported, object, valid, absolute, pathKey,
   inObservedDirectory, activityPath, expectedSession, ids, timestamp, array, validIdentity, validRecord, ownedSession,
   readRecord, readActivityFile, pendingInstructions, publicCompaction, compactedSession, completedCompaction,
@@ -200,6 +201,15 @@ export async function readTerminalActivity(record, deps = {}) {
   // the recurrence window is judged against this clock. It is injectable for deterministic tests.
   const now = (deps.now ?? Date.now)();
   try { return publicActivity(await readActivityFile(record), agent, now); } catch { return null; }
+}
+
+// Private transition evidence. Keep these versions out of dashboard activity.
+export async function readHandoffActivity(record, deps) {
+  const agent = readableActivityAgent(record);
+  if (record.agentType !== "codex" || !agent) return null;
+  const value = await readActivityFile(record);
+  const activity = publicActivity(value, agent, (deps.now ?? Date.now)());
+  return activity && { activity, version: activityVersion(value), previous: value.previousActivityVersion };
 }
 
 // Dashboard display only. Control/monitor readers keep the uncached function
@@ -592,6 +602,10 @@ export async function windowClaim(root, record, deps, known, onFailure) {
     listTasks: deps.listTasks ?? ((root, project) => readWorkflowProjection(root, project, state => selectTasks(state.tasks), { metadataOnly: true, readOnlySelection: true })) }); }
   catch (error) {
     onFailure?.(workflowReadFailureCode(error));
+    return undefined;
+  }
+  if (await blockedHandoffForRun(root, record, tasks, deps.journalRoot)) {
+    onFailure?.("handoff_review_required");
     return undefined;
   }
   const assigned = tasks.filter(task => task.status === "in_progress" && task.assignedAgentId === record.agentId);

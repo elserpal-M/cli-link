@@ -18,7 +18,7 @@ const portableFiles = new Set([
 ]);
 const geminiSharedScripts = new Set(["gemini-web-connection.mjs", "gemini-web-extension.mjs", "gemini-web-first-send.mjs"]);
 const portableScripts = new Set([
-  "antigravity-app-hook.mjs", "antigravity-app-service.mjs", "apply-portable-update.mjs", "connect-antigravity-app.mjs",
+  "antigravity-app-hook.mjs", "antigravity-app-service.mjs", "apply-portable-update.mjs", "cli-link-project.mjs", "connect-antigravity-app.mjs",
   "connect-desktop.mjs", "create-shortcuts.ps1", "desktop-diagnostics-runner.mjs", "focus-terminal.ps1", "install-mcp-entry.mjs",
   ...geminiSharedScripts, "gemini-web-task.mjs",
   "prepare-gemini-web-extension.mjs", "start-gemini-web.mjs",
@@ -33,7 +33,7 @@ const portableGuides = new Set([
   "images/windows.png", "images/review.png",
   "ANTIGRAVITY.zh-CN.md", "CHANNEL-DIAGNOSTICS.zh-CN.md", "CLI-HISTORY.zh-CN.md", "CLI-REFERENCE.zh-CN.md",
   "CURRENT-RELEASE.zh-CN.md", "DESKTOP-CREATION.zh-CN.md", "DESKTOP-CLI-LINK.zh-CN.md", "DESKTOP_ASSOCIATIONS.md", "GEMINI-WEB.zh-CN.md", "IMAGE-PATH-WORKFLOW.zh-CN.md",
-  "MCP-STABLE-ENTRY.zh-CN.md", "NAMING.zh-CN.md", "PORTABLE.zh-CN.md", "QUICKSTART.zh-CN.md", "RELEASE-ACCEPTANCE.zh-CN.md",
+  "MCP-STABLE-ENTRY.zh-CN.md", "NAMING.zh-CN.md", "PORTABLE.zh-CN.md", "PROJECT-INSPECTION.zh-CN.md", "QUICKSTART.zh-CN.md", "RELEASE-ACCEPTANCE.zh-CN.md",
   "RESULT-WAKE-QUICKSTART.zh-CN.md", "SCHEDULED-SENDS.zh-CN.md", "STARTUP-CHOICES.zh-CN.md", "TECHNICAL-REFERENCE.en.md", "UPDATES.zh-CN.md",
   "WINDOWS-VALIDATION.zh-CN.md", "app-panel.zh-CN.md", "cc-controller.md", "desktop-recovery.md", "desktop-wake.md",
   "external-collaboration.zh-CN.md", "initial-task.zh-CN.md", "magpie-channels.zh-CN.md", "native-task-results.md",

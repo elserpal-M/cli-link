@@ -27,6 +27,14 @@ export async function antigravitySettings(record) {
   return settings;
 }
 
+// A replacement CLI needs a new MCP binding, without reapplying model or startup preferences.
+export async function writeAntigravityBridge(record, bridge) {
+  const config = path.join(configDirectory(record), "mcp_config.json");
+  const original = JSON.parse(await readFile(config, "utf8").catch(error => error.code === "ENOENT" ? "{}" : Promise.reject(error)));
+  await atomicWrite(config, JSON.stringify({ ...original, mcpServers: { ...original.mcpServers,
+    cli_link: { ...bridge, env: { ...bridge.env, CLI_LINK_CLIENT: "antigravity" } } } }, null, 2) + "\n");
+}
+
 export async function prepareAntigravityTerminal(record, bridge, modelSettings) {
   if (record.selectedChannelId === agyGoogleAccountId)
     await shareAntigravityWindowHistory(record.homeDirectory, antigravityWindowHome(record));
@@ -55,10 +63,7 @@ export async function prepareAntigravityTerminal(record, bridge, modelSettings) 
   if (record.startup?.mode === "saved" && record.startup.trustWorkspace)
     selected.trustedWorkspaces = [...new Set([...(settings.trustedWorkspaces ?? []), record.cwd])];
   await atomicWrite(settingsFile(record), JSON.stringify(selected, null, 2) + "\n");
-  const config = path.join(configDirectory(record), "mcp_config.json");
-  const original = JSON.parse(await readFile(config, "utf8").catch(error => error.code === "ENOENT" ? "{}" : Promise.reject(error)));
-  await atomicWrite(config, JSON.stringify({ ...original, mcpServers: { ...original.mcpServers,
-    cli_link: { ...bridge, env: { ...bridge.env, CLI_LINK_CLIENT: "antigravity" } } } }, null, 2) + "\n");
+  await writeAntigravityBridge(record, bridge);
   const applied = record.startup?.mode === "saved" && record.startup.trustWorkspace ? ["trustWorkspace"] : [];
   if (!account && record.startup?.mode === "saved" && record.startup.skipWelcome) {
     // Managed profiles use API-key auth without copying an account. Native 1.5.18

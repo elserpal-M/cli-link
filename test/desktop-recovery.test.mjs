@@ -9,13 +9,14 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { registerAgent, createTask, claimTask, updateTask } from "../src/workflow.mjs";
-import { configureDesktopWake, configureDesktopRecovery, deliverDesktopRecovery, deliverDesktopResults, listDesktopWake, startDesktopWakeMonitor } from "../src/desktop-wake.mjs";
+import { configureDesktopWake, configureDesktopRecovery, deliverDesktopRecovery, deliverDesktopResults, listDesktopWake, reviewDesktopHandoff, startDesktopWakeMonitor } from "../src/desktop-wake.mjs";
 import { createDashboard } from "../src/dashboard.mjs";
 import { connectCodexApp, latestTurnEvidence } from "../src/codex-app-client.mjs";
 import { inspectDesktopTurnReply } from "../src/desktop-context.mjs";
 import { desktopGoalControlAvailable } from "../src/desktop-goal.mjs";
 import { configureRecoveryPolicy } from "../src/recovery-policy.mjs";
 import { readGuardIncidents } from "../src/guard-incidents.mjs";
+import { listRecoverySessions } from "../src/recovery-guard.mjs";
 import { normalizeRecoveryRules } from "../src/recovery-rules.mjs";
 
 test("Desktop rule edits cancel an unsent retry without resetting a prior receipt or sending Goal actions", async t => {
@@ -103,6 +104,72 @@ test("Desktop records a covered refusal once without interrupting new work or gu
   assert.equal(records.records[0].turnId, "old-refusal"); assert.equal(f.sends.length, 0);
   assert.equal(records.records[0].reason, "content_filter"); assert.doesNotMatch(JSON.stringify(records), /PRIVATE/);
   assert.equal((await f.state()).recovery.state, "running");
+});
+
+test("a policy refusal and a later successful chat do not conceal a still-blocked Goal or replay the turn", async t => {
+  const f = withGoal(await replyFixture(t), "blocked"), home = path.join(f.root, "desktop-home");
+  const { threadId } = f.context;
+  f.deps.platform = "other";
+  await f.configure(true, { resumeGoal: true });
+  const index = new DatabaseSync(path.join(home, "state_5.sqlite"));
+  index.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, source, title, cwd, archived)");
+  index.prepare("INSERT INTO threads VALUES (?, 'desktop', 'Example', NULL, 0)").run(threadId);
+  index.close();
+  const list = async () => (await listRecoverySessions(f.root, { project: f.project, client: "codex-desktop" }, {
+    ...f.deps, catalog: async () => ({ sessions: [], sources: [], truncated: false }),
+  })).sessions[0];
+  const completedAt = f.time / 1000;
+  const message = "Invalid prompt: your prompt was flagged as potentially violating our usage policy. PRIVATE";
+  f.thread.latestTurn = latestTurnEvidence({ turns: [{ id: "refused", status: "failed", completedAt, error: { message } }] }, ["Invalid prompt"]);
+  for (const state of ["systemError", "idle"]) {
+    f.thread.state = state;
+    const { recovery } = await f.pump();
+    assert.equal(recovery.code, "desktop_policy_rejection");
+    assert.equal(recovery.state, "waiting_for_user");
+    assert.equal(recovery.enabled, true);
+    assert.equal(recovery.attempts, 0);
+  }
+  const incidents = await readGuardIncidents(f.root);
+  assert.deepEqual(incidents.records.map(r => r.code), ["policy_violation"]);
+  const file = path.join(home, "goals_1.sqlite");
+  assert.equal((await list()).goalStatus, undefined);
+  assert.ok(!(await fs.readdir(home)).includes("goals_1.sqlite"));
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE thread_goals(thread_id TEXT PRIMARY KEY, status TEXT, updated_at_ms INTEGER, objective TEXT)");
+    const put = db.prepare("INSERT OR REPLACE INTO thread_goals VALUES (?, ?, ?, 'PRIVATE_GOAL')");
+    put.run(randomUUID(), "blocked", f.time);
+    assert.equal((await list()).goalStatus, undefined);
+    put.run(threadId, "blocked", f.time + 705);
+    const current = await list();
+    assert.equal(current.reason, "desktop_policy_rejection");
+    assert.equal(current.goalStatus, "blocked");
+    assert.equal(current.goalReason, "policy_rejection");
+    for (const [state, status] of [["active","inProgress"],["idle","completed"]]) {
+      f.advance(20); f.thread.state = state;
+      f.thread.latestTurn = { id: "user-continued", status, finalReplyRecorded: true };
+      await f.pump();
+      const before = await readFile(f.file);
+      const row = await list();
+      assert.equal(row.state, status === "inProgress" ? "running" : "watching");
+      assert.equal(row.reason, null);
+      assert.equal(row.goalStatus, "blocked"); assert.equal(row.goalReason, "policy_rejection");
+      assert.doesNotMatch(JSON.stringify([row, incidents]), /PRIVATE|Invalid prompt|policyAtMs|goalControl/);
+      assert.deepEqual(await readFile(f.file), before);
+    }
+    for (const status of ["active", "paused", "complete", "budgetLimited", "usageLimited", "unknown"]) {
+      put.run(threadId, status, f.time);
+      const row = await list();
+      assert.equal(row.goalStatus, undefined); assert.equal(row.goalReason, undefined);
+    }
+    put.run(threadId, "blocked", f.time);
+    const later = await list();
+    assert.equal(later.goalStatus, "blocked"); assert.equal(later.goalReason, undefined);
+    db.exec("DROP TABLE thread_goals");
+    assert.equal((await list()).goalStatus, undefined);
+  } finally { db.close(); }
+  assert.deepEqual(f.goalCalls, []); assert.deepEqual(f.sends, []);
+  assert.doesNotMatch(await readFile(f.file, "utf8"), /Invalid prompt|PRIVATE_GOAL/);
 });
 
 test("Desktop keeps a policy hold when incident history is unwritable", async t => {
@@ -233,6 +300,96 @@ async function fixture(t, { defaultGoal = false } = {}) {
   if (!defaultGoal) await f.configure(false, { resumeGoal: false });
   return f;
 }
+
+async function desktopHandoffFixture(t) {
+  const f = await fixture(t);
+  const { threadId } = f.context, turnId = randomUUID(), target = randomUUID();
+  f.thread.latestTurn = { id: turnId, status: "failed", failureKind: "other" };
+  await f.configure();
+  const state = await f.pump();
+  assert.equal(state.recovery.code, "desktop_other_failure");
+  const input = { ...f.input, threadId, turnId, expectedRevision: state.revision };
+  const owner = path.join(f.root, ".runtime", "desktop-wake", ".targets", threadId + ".json");
+  const snapshot = () => Promise.all([f.file, owner].map(file => readFile(file, "utf8")));
+  const edit = async (change, file = f.file) => {
+    const row = JSON.parse(await readFile(file, "utf8"));
+    change(row);
+    await writeFile(file, JSON.stringify(row));
+  };
+  const calls = [];
+  const deps = { handoffOwner: "codex-relay", codexRelayFetch: async (url, options) => {
+    calls.push({ url, options });
+    await f.inFlight?.();
+    return Response.json({ sessions: [{ sessionId: threadId, relayStatus: "confirmed", relayTurnId: turnId,
+      latestSessionId: target, latest: { sessionId: target, status: "completed", title: "PRIVATE" } }] });
+  } };
+  const check = (overrides = {}, adapters = {}) => reviewDesktopHandoff(f.root, { ...input, ...overrides }, { ...deps, ...adapters });
+  return Object.assign(f, { check, calls, snapshot, edit, owner, turnId, target, state });
+}
+
+test("Desktop handoff checks only the selected held turn, reports progress and never follows a claimed successor", async t => {
+  const f = await desktopHandoffFixture(t);
+  const before = await f.snapshot(), reads = f.reads;
+  const result = await f.check({ url: "https://ignored.invalid/", title: "PRIVATE", sessionId: f.target });
+  assert.deepEqual(result, { external: { source: "codex-relay", status: "reported", activity: "completed" },
+    firstTurn: "unknown", settings: "unknown", delivery: "unknown", needsReview: true, retryable: false });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].url, "http://127.0.0.1:17321/api/sessions/batch");
+  assert.deepEqual(JSON.parse(f.calls[0].options.body), { sessionIds: [f.context.threadId] });
+  assert.equal(f.reads, reads);
+  assert.deepEqual(f.sends, []);
+  assert.deepEqual(await f.snapshot(), before);
+});
+
+test("Desktop handoff requires host consent, a matching recovery owner and no rival local delivery", async t => {
+  const f = await desktopHandoffFixture(t);
+  const before = await f.snapshot();
+  for (const deps of [{ handoffOwner: undefined }, { handoffOwner: "cli-link" }, { codexRelayFetch: undefined },
+    { signal: AbortSignal.abort() }])
+    assert.equal((await f.check({ handoffOwner: "codex-relay" }, deps)).status, "blocked");
+  for (const input of [{ agentId: "other" }, { project: "other" }, { threadId: randomUUID() }, { turnId: randomUUID() },
+    { expectedRevision: f.state.revision + 1 }]) assert.equal((await f.check(input)).status, "blocked");
+  assert.deepEqual(await f.snapshot(), before);
+  for (const change of [
+    row => { row.lifecycle = { state: "archived" }; },
+    row => { row.context.threadId = randomUUID(); },
+    row => { row.handoffOwner = "cli-link"; },
+    row => { row.recovery.enabled = false; },
+    row => { row.recovery.heldCode = "desktop_interrupted"; },
+    row => { row.recovery.lastFailure.turnId = randomUUID(); },
+    row => { row.recovery.lastAttempt = { turnId: f.turnId, state: "sent" }; },
+    row => { row.lastResultTurnId = f.turnId; },
+    row => { row.deliveries["message:test"] = { state: "uncertain" }; },
+  ]) {
+    await f.edit(change);
+    assert.equal((await f.check()).status, "blocked");
+    await writeFile(f.file, before[0]);
+  }
+  await f.edit(row => { row.project = "elsewhere"; }, f.owner);
+  assert.equal((await f.check()).status, "blocked");
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.sends, []);
+});
+
+test("Desktop handoff discards replies after another turn, local delivery or owner change without modifying the new record", async t => {
+  const f = await desktopHandoffFixture(t);
+  const before = await f.snapshot();
+  for (const change of [
+    () => f.edit(row => { row.revision++; }),
+    () => f.edit(row => { row.context.goalControl = { homeDirectory: f.root }; }),
+    () => f.edit(row => { row.recovery.heldTurnId = randomUUID(); }),
+    () => f.edit(row => { row.recovery.lastAttempt = { turnId: f.turnId, state: "sending" }; }),
+    () => f.edit(row => { row.agentId = "other"; }, f.owner),
+  ]) {
+    let changed;
+    f.inFlight = async () => { await change(); changed = await f.snapshot(); };
+    assert.deepEqual(await f.check(), { status: "blocked", stage: "review", reason: "observation_changed", retryable: false });
+    assert.deepEqual(await f.snapshot(), changed);
+    await writeFile(f.file, before[0]); await writeFile(f.owner, before[1]);
+  }
+  assert.equal(f.calls.length, 5);
+  assert.deepEqual(f.sends, []);
+});
 
 async function replyFixture(t) {
   const f = await fixture(t);

@@ -37,13 +37,17 @@
 
 `nativeWindow.group` 显示本次运行保存的组 owner、来源和原任务；`work.current.replyToAgentId` 表示当前任务的协调者。这两个身份可以不同。主控分支接手或旧聊天归档不自动搬动、重启或改写正在运行的标签。
 
+查询窗口时，`status` 随本次进程观测更新。摘要里 `work.current.status` 表示任务认领状态，`work.current.executionState` 表示该次执行是否还在运行。若已认领的窗口被关闭，任务可能仍为 `in_progress`，执行状态为 `interrupted`。进程身份不确定或正在切换时返回 `unknown`。接手前请核对原任务、检查点和结果回执。
+
 受托管 CC/Codex 可沿用已有 `POST /api/terminals/:id/configure`，单独提交 `windowGroup: {desktopAgentId, expectedThreadId}`，加上 project、expectedRevision、requestId。选原组时引用它原来注册的主控与准确 thread；选新主控则是下次启动的新组。原绑定必须仍存在且未 deleted。配置只保存下次启动偏好，`groupPreference.pending` 区分已存偏好与本次运行位置。CC/Codex 混合标签已有共同分组机制。此接口不移动现有标签，不直接接受内部 WT group 字符串。
 
 ## 轻量状态查询
 
 - `cli_link_list_tasks` 返回 `{tasks, total, hasMore, nextCursor}`，默认20条，可按 taskIds、status、agentId、replyToAgentId、workflowId筛选。摘要最多240字，不含完整目标、验证、指令正文或历史。继续翻页需保留筛选；相关任务变更后 cursor 拒绝并要求重读第一页。需要操作时仍调用 `cli_link_get_task`。
 - `cli_link_list_agents` 默认按最近心跳返回 50 条精简记录（含 `runtime`），从 `.agents` 取列表。`status` 按有效状态筛选，`nameContains` 不区分大小写匹配 ID 或显示名，`lastSeenAfter` 严格晚于指定 ISO 时间。翻页时保留筛选与 `compact`，把 `nextCursor` 传给 `cursor`。读取 revision 等完整字段需用 `compact=false`。
-- `cli_link_list_terminals` 默认 `projection=brief`，返回窗口身份、时间和进程观察，支持 `project + terminalIds` 精确取窗。`projection=summary` 还返回公开活动、当前领取、最近 packet、待派数量、守护回执和组归属。两者都不读取原生历史、模型/权限配置或扫描后台 worker。需要原生详情时显式用 `projection=full`。摘要查询不是启动或控制的依据，控制仍鲜读身份与 revision。
+- `cli_link_list_terminals` 默认 `projection=brief`，返回窗口身份、时间和进程观察。支持 `project + terminalIds` 精确取窗，或用 `sessionIds` 查当前绑定。候选和历史会话不参与匹配。参见[会话与窗口核对](CLI-REFERENCE.zh-CN.md)。
+- `projection=summary` 还返回公开活动、当前领取、最近 packet、待派数量、守护回执和组归属。`work.current` 只认本次运行唯一且身份一致的领取。冲突时返回 `work.state=unknown` 和 `claim_inconsistent`。同一次运行更换进程时保留领取，执行状态待核实。退出后领取仍可为 `in_progress`，执行状态为 `interrupted`。最近回报和派发目标都不能证明当前在执行。
+- 这两种查询均不读取原生历史、模型或权限配置，也不扫描后台 worker。需要原生详情时显式用 `projection=full`。控制前仍需重新核对身份和 revision。
 - 摘要复用现有 workflow metadata 读取器。它减少输出及保留的历史对象，仍可能读取底层 workflow 文件；分页不等于底层存储已经分片，也不能以合成验证冒充实际30秒问题已消失。
 
 ## 宿主工具连接中断

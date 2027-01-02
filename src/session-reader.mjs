@@ -11,6 +11,7 @@ import { acquireDirectoryLock } from "./lock.mjs";
 import { atomicWrite } from "./atomic-file.mjs";
 import { redact } from "./progress.mjs";
 import { ownedCodexThreadSource } from "./codex-live-control.mjs";
+import { terminalHomeLayout } from "./terminal-home.mjs";
 import { resolveClaudeConfigDirectory, sessionMetadataFromFile } from "./claude-history.mjs";
 
 const ANTIGRAVITY_CLIENTS = ["antigravity-app", "antigravity-cli"];
@@ -308,12 +309,12 @@ async function listPanelTerminalRecords(root, agentType) {
       if (!content) continue;
       try {
         const record = JSON.parse(content);
-        if (record?.agentType !== agentType || !UUID_RE.test(record.id ?? "")) continue;
+        if (record?.agentType !== agentType || typeof record.id !== "string" || !UUID_RE.test(record.id)
+          || entry.name !== record.id + ".json" || record.project != null && record.project !== folder.name
+          || record.schemaVersion != null && record.schemaVersion !== 1) continue;
         // A managed agy home can still contain older exports without a current chat.
-        if (agentType === "antigravity") {
-          if (record.project && record.project !== folder.name) continue;
-          record.project = folder.name;
-        } else if (!UUID_RE.test(record.nativeSessionId ?? "")) continue;
+        if (agentType === "antigravity") record.project = folder.name;
+        else if (typeof record.nativeSessionId !== "string" || !UUID_RE.test(record.nativeSessionId)) continue;
         records.push(record);
       } catch {}
     }
@@ -322,15 +323,16 @@ async function listPanelTerminalRecords(root, agentType) {
 }
 
 async function ownedTerminalHome(record) {
-  if (!UUID_RE.test(record?.id ?? "") || !path.isAbsolute(record.installationRoot ?? "")) return null;
-  const expected = path.resolve(record.installationRoot, "homes", "terminals", record.id);
+  const layout = record && terminalHomeLayout(record);
+  if (!layout) return null;
+  const { expected } = layout;
   if (path.resolve(record.homeDirectory ?? "") !== expected) return null;
   const [actual, installReal] = await Promise.all([
     realpath(expected).catch(missingOrBrokenLink),
-    realpath(record.installationRoot).catch(missing),
+    layout.custom ? layout.root : realpath(layout.root).catch(missing),
   ]);
   if (!actual || !installReal) return null;
-  if (path.relative(path.join(installReal, "homes", "terminals", record.id), actual)) return null;
+  if (path.relative(path.join(installReal, layout.tail), actual)) return null;
   return actual;
 }
 
@@ -377,7 +379,7 @@ async function claudeRecordings(root, exactIds, deps) {
     if (proj && !path.relative(path.join(home, "projects"), proj) && !dirs.includes(proj)) dirs.push(proj);
   }
   const candidates = [];
-  const exactNames = exactIds?.size === 1 ? Array.from(exactIds, id => id + ".jsonl") : null;
+  const exactNames = exactIds?.size <= 1 ? Array.from(exactIds, id => id + ".jsonl") : null;
   for (const projectsDir of dirs) {
     const folders = await readdir(projectsDir, { withFileTypes: true }).catch(() => []);
     for (const folder of folders) {
@@ -407,9 +409,17 @@ async function claudeRecordings(root, exactIds, deps) {
   return { candidates, available: dirs.length > 0 };
 }
 
-async function listClaudeSessions(root, { query, limit, exactIds = null }, deps) {
-  const { candidates, available } = await claudeRecordings(root, exactIds, deps);
-  const recent = exactIds ? candidates : candidates.slice(0, 300);
+// A full UUID selects a recording, even if another title or path quotes it.
+// null means client-wide access; an empty intersection must stay empty.
+function requestedSessionIds(exactIds, sessionId) {
+  if (!sessionId) return exactIds;
+  return new Set(!exactIds || exactIds.has(sessionId) ? [sessionId] : []);
+}
+
+async function listClaudeSessions(root, { query, limit, exactIds = null, sessionId }, deps) {
+  const requested = requestedSessionIds(exactIds, sessionId);
+  const { candidates, available } = await claudeRecordings(root, requested, deps);
+  const recent = requested ? candidates : candidates.slice(0, 300);
   const needle = query.toLowerCase();
   const sessions = [];
   const seenIds = new Set();
@@ -432,7 +442,9 @@ async function listClaudeSessions(root, { query, limit, exactIds = null }, deps)
     });
     if (sessions.length >= limit) break;
   }
-  return { sessions, available, truncated: candidates.length > recent.length || sessions.length >= limit };
+  const missing = sessionId && requested.has(sessionId) && !sessions.length;
+  return { sessions, available, truncated: candidates.length > recent.length || sessions.length >= limit,
+    ...(missing ? { exactLookupStatus: available ? "recording_unavailable" : "source_unavailable" } : {}) };
 }
 
 function extractAntigravityUserText(raw) {
@@ -555,7 +567,7 @@ async function antigravityCliRecordings(root, exactIds, deps) {
 async function listAntigravityCliSessions(root, { query, limit, exactIds }, deps) {
   const id = query.toLowerCase();
   const exact = UUID_RE.test(id);
-  const requested = exact ? new Set(!exactIds || exactIds.has(id) ? [id] : []) : exactIds;
+  const requested = requestedSessionIds(exactIds, exact ? id : null);
   const recordings = await antigravityCliRecordings(root, requested, deps);
   return recentAntigravitySessions("antigravity-cli", recordings, exact ? "" : query, limit);
 }
@@ -662,7 +674,7 @@ export async function listReadableSessions(root, input = {}, deps = {}) {
         } catch {}
       }
       if (exactOnlyClients.length) {
-        const ids = new Set(exactOnlyClients.flatMap(c => [...(allowedBySession.get(c) ?? [])]));
+        const ids = new Set(exactOnlyClients.flatMap(c => [...requestedSessionIds(allowedBySession.get(c), sessionId)]));
         try {
           const rows = listCodexDbSessions(codexHome, { clients: exactOnlyClients, query: "", includeArchived: true, limit: ids.size + 1, exactIds: ids })
             .filter(row => (!trimmedQuery || [row.title, row.sessionId, row.cwd].some(v => typeof v === "string" && v.toLowerCase().includes(trimmedQuery.toLowerCase())))
@@ -676,7 +688,7 @@ export async function listReadableSessions(root, input = {}, deps = {}) {
     if (codexTargets.includes("codex-cli") && (enabledClientSet.has("codex-cli") || allowedBySession.has("codex-cli"))) {
       const exactIds = enabledClientSet.has("codex-cli") ? null : allowedBySession.get("codex-cli");
       try {
-        const panelRows = await listPanelCodexSessions(root, { query: trimmedQuery, exactIds });
+        const panelRows = await listPanelCodexSessions(root, { query: trimmedQuery, exactIds: requestedSessionIds(exactIds, sessionId) });
         sessions.push(...panelRows);
         panelCodexAvailable = true;
       } catch (error) {
@@ -694,10 +706,11 @@ export async function listReadableSessions(root, input = {}, deps = {}) {
   if (requestedClients.includes("claude") && (enabledClientSet.has("claude") || allowedBySession.has("claude"))) {
     const exactIds = enabledClientSet.has("claude") ? null : allowedBySession.get("claude");
     try {
-      const result = await listClaudeSessions(root, { query: trimmedQuery, limit: limit + 1, exactIds }, deps);
+      const result = await listClaudeSessions(root, { query: trimmedQuery, limit: limit + 1, exactIds, sessionId }, deps);
       sessions.push(...result.sessions);
       truncated ||= result.truncated;
-      sources.push({ client: "claude", available: result.available });
+      sources.push({ client: "claude", available: result.available,
+        ...(result.exactLookupStatus ? { exactLookupStatus: result.exactLookupStatus } : {}) });
     } catch (error) {
       if (isSessionReaderError(error)) throw error;
       sources.push({ client: "claude", available: false });

@@ -2,12 +2,14 @@ import "./support/test-temp.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { listCodexSessions } from "../src/codex-history.mjs";
 import { prepareClaudeHistory } from "../src/claude-history.mjs";
 import { readSessionPreview } from "../src/session-preview.mjs";
+import { preflightProjectRename } from "../src/project-rename-preflight.mjs";
+import { transformConversationOperation } from "../src/project-shared-transform.mjs";
 import { manageTerminalSession } from "../src/terminals.mjs";
 import { listConversations, previewConversation, manageConversations, readConversationOperation } from "../src/session-catalog.mjs";
 import { createDashboard } from "../src/dashboard.mjs";
@@ -213,6 +215,93 @@ test("batch deletion keeps unselected history and removes the window only after 
   }
   assert.equal(f.calls.length, 2);
   await assert.rejects(readFile(path.join(f.root, ".runtime", "terminals", f.codex.project, f.codex.id + ".json")), { code: "ENOENT" });
+});
+
+test("a completed cross-project batch survives consecutive project renames and replays its saved result", async t => {
+  const f = await fixture(t), other = await f.terminal("codex", "other");
+  const c = await f.codexFile(other.homeDirectory, other.nativeSessionId);
+  const batch = await f.batch("archive", [f.a.id, f.b.id, c.id]);
+  const result = await manageConversations(f.root, batch, f.deps);
+  assert.equal(result.state, "completed");
+  assert.equal(result.done, 3);
+  assert.equal(f.calls.length, 3);
+
+  const location = ".runtime/conversation-operations", directory = path.join(f.root, location);
+  const fileName = batch.requestId + ".json", file = path.join(directory, fileName);
+  const original = await readFile(file), entries = await readdir(directory);
+  const source = JSON.parse(original), snapshot = structuredClone(source);
+  const change = { fromProject: "catalog", toProject: "renamed", fileName };
+  const inspected = await preflightProjectRename(f.root, change);
+  assert.deepEqual(inspected.shared, [{ location, count: 1 }]);
+  assert.deepEqual(inspected.blockers, []);
+  const serialized = JSON.stringify(inspected);
+  for (const value of [batch.requestId, source.fingerprint, f.a.id, f.b.id, c.id, f.codex.id, other.id, "VISIBLE_PRIVATE_MESSAGE"])
+    assert.ok(!serialized.includes(value), "preflight must expose only the shared location and count");
+  assert.deepEqual(await readFile(file), original);
+  assert.deepEqual(await readdir(directory), entries);
+
+  for (const corrupt of [
+    receipt => { receipt.fingerprint = "0".repeat(64); },
+    receipt => { receipt.items[0].invocation.project = "unrelated"; },
+    receipt => { delete receipt.revisions[`catalog:${f.codex.id}`]; },
+  ]) {
+    const receipt = structuredClone(source);
+    corrupt(receipt);
+    assert.throws(() => transformConversationOperation(receipt, change), { code: "invalid_project_state" });
+  }
+  assert.throws(() => transformConversationOperation(source, { ...change, fileName: "wrong.json" }), { code: "invalid_project_state" });
+  assert.throws(() => transformConversationOperation(source, { ...change, toProject: "other" }), { code: "target_project_exists" });
+
+  const first = transformConversationOperation(source, change);
+  assert.equal(first.count, 1);
+  assert.notEqual(first.receipt.fingerprint, source.fingerprint);
+  const second = transformConversationOperation(first.receipt, { ...change, fromProject: "renamed", toProject: "new-project" });
+  assert.equal(second.count, 1);
+  assert.notEqual(second.receipt.fingerprint, first.receipt.fingerprint);
+  assert.deepEqual(source, snapshot);
+  assert.deepEqual(second.receipt, {
+    ...source, fingerprint: second.receipt.fingerprint,
+    items: source.items.map(item => item.target.project !== "catalog" ? item : {
+      ...item, target: { ...item.target, project: "new-project" }, invocation: { ...item.invocation, project: "new-project" },
+    }),
+    revisions: { [`other:${other.id}`]: source.revisions[`other:${other.id}`],
+      [`new-project:${f.codex.id}`]: source.revisions[`catalog:${f.codex.id}`] },
+  });
+
+  // Simulate publishing only this fixture's translated receipt. Replaying a
+  // settled batch does not need to rediscover its already processed sessions.
+  await writeFile(file, JSON.stringify(second.receipt));
+  const replay = { ...batch, targets: batch.targets.map(target =>
+    target.project === "catalog" ? { ...target, project: "new-project" } : target) };
+  assert.deepEqual(await manageConversations(f.root, replay, f.deps), result);
+  await assert.rejects(manageConversations(f.root, batch, f.deps), { code: "request_conflict" });
+  assert.equal(f.calls.length, 3);
+});
+
+test("an unconfirmed request in another project blocks renaming any target in its saved batch", async t => {
+  const f = await fixture(t), other = await f.terminal("codex", "other");
+  const c = await f.codexFile(other.homeDirectory, other.nativeSessionId);
+  const batch = await f.batch("archive", [f.a.id, c.id]);
+  batch.targets.sort((a, b) => Number(b.project === "other") - Number(a.project === "other"));
+  const result = await manageConversations(f.root, batch, { ...f.deps, manageSession: async (...args) => {
+    await manageTerminalSession(...args);
+    throw new Error("synthetic lost response");
+  } });
+  assert.equal(result.state, "unconfirmed");
+  assert.deepEqual(result.items.map(item => item.state), ["uncertain", "pending"]);
+  assert.equal(f.calls.length, 1);
+
+  const location = ".runtime/conversation-operations", fileName = batch.requestId + ".json";
+  const file = path.join(f.root, location, fileName), original = await readFile(file), source = JSON.parse(original);
+  const change = { fromProject: "catalog", toProject: "renamed", fileName };
+  assert.throws(() => transformConversationOperation(source, change), { code: "active_conversation_operation" });
+  assert.throws(() => transformConversationOperation(source, { ...change, fromProject: "other" }), { code: "active_conversation_operation" });
+  assert.deepEqual(transformConversationOperation(source, { ...change, fromProject: "unrelated" }), { receipt: source, count: 0 });
+  const inspected = await preflightProjectRename(f.root, change);
+  assert.deepEqual(inspected.shared, []);
+  assert.deepEqual(inspected.blockers, [{ location, code: "active_conversation_operation" }]);
+  assert.deepEqual(await readFile(file), original);
+  assert.equal(f.calls.length, 1);
 });
 
 test("Claude catalog identity survives archive and restore, then deletes only the selected native conversation", async t => {

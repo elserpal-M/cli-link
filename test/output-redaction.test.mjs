@@ -94,6 +94,127 @@ test("deterministic redactor maps identical secrets (bare or Bearer) to stable n
   assert.equal(third.value, second.value);
 });
 
+test("short credentials, padding and custom schemes are removed without consuming the next header", () => {
+  const redactor = createSecretRedactor();
+  const expected = [
+    "Authorization: [REDACTED]", "Proxy-Authorization: [REDACTED]", "Authorization: [REDACTED]",
+    "[REDACTED]", "Content-Type: text/plain", "next line",
+  ].join("\r\n");
+  const input = [
+    "Authorization: Bearer tiny", "Proxy-Authorization: Basic YWI=", "Authorization: Test short-fixture",
+    "Authorization:", "Content-Type: text/plain", "next line",
+  ].join("\r\n");
+  assert.deepEqual(redactor.redactText(input), { value: expected, redactions: 4 });
+  assert.deepEqual(redactor.redactText(expected), { value: expected, redactions: 0 });
+  assert.equal(redactor.redactText("Bearer short-demo-").value, "[REDACTED]");
+  assert.equal(redactor.redactText("Basic YQ==").value, "[REDACTED]");
+  const prose = "See basic usage and basic examples.\nAuthorization: process.env.HEADER,\nauthorization: string | undefined;\nBearer\nnext line";
+  assert.deepEqual(redactor.redactText(prose), { value: prose, redactions: 0 });
+  assert.equal(redactor.redactText("Basic usage").redactions, 0);
+  assert.equal(redactor.redactText("sent Bearer tiny").value, "sent [REDACTED]");
+});
+
+test("redacting escaped HTTP fragments preserves adjacent bytes and makes a second pass a no-op", () => {
+  const redactor = createSecretRedactor({ deterministic: true });
+  const input = "if b'\\r\\nauthorization:' in data: pass\nb'\\r\\nProxy-Authorization: Test sample\\r\\nAccept: */*'";
+  const value = "if b'\\r\\n[REDACTED]' in data: pass\nb'\\r\\n[REDACTED]\\r\\nAccept: */*'";
+  assert.deepEqual(redactor.redactText(input), { value, redactions: 2 });
+  assert.deepEqual(redactor.redactText(value), { value, redactions: 0 });
+});
+
+test("escaped LF and mixed line endings protect the whole header and keep neighboring fields", () => {
+  const input = "GET / HTTP/1.1\\nAuthorization: Custom synthetic-values\\nAccept: */*\\r\\n  Proxy-Authorization: Scheme xyz\nDone";
+  const value = "GET / HTTP/1.1\\n[REDACTED]\\nAccept: */*\\r\\n  [REDACTED]\nDone";
+  for (const deterministic of [true, false]) {
+    const redactor = createSecretRedactor({ deterministic });
+    assert.deepEqual(redactor.redactText(input), { value, redactions: 2 });
+    assert.deepEqual(redactor.redactText(value), { value, redactions: 0 });
+    const result = redactor.redactTextOrJson(JSON.stringify({ log: input, accept: "plain" }));
+    assert.deepEqual(JSON.parse(result.value), { log: value, accept: "plain" });
+  }
+});
+
+test("distinguishes Basic prose from short credentials even without padding", () => {
+  const redactor = createSecretRedactor();
+  const prose = "Basic usage. See basic file-based settings, basic 2D images. Basic 2D. Basic 3D... Basic image-processing.";
+  assert.deepEqual(redactor.redactText(prose), { value: prose, redactions: 0 });
+  const repeated = (prose + "\n").repeat(512);
+  assert.deepEqual(redactor.redactText(repeated), { value: repeated, redactions: 0 });
+  const sample = Buffer.from("a:b").toString("base64");
+  assert.equal(redactor.redactText("Basic " + sample).value, "[REDACTED]");
+  assert.equal(redactor.redactText("Authorization: Basic xy").value, "Authorization: [REDACTED]");
+  assert.equal(redactor.redactText("Proxy-Authorization: Basic file-based").value, "Proxy-Authorization: [REDACTED]");
+  assert.equal(redactor.redactText("Basic " + sample + ".").value, "[REDACTED]");
+  assert.equal(redactor.redactText("Bearer xy").value, "[REDACTED]");
+});
+
+test("keeps Bearer prose words intact while still redacting real bearer credentials", () => {
+  for (const deterministic of [true, false]) {
+    const redactor = createSecretRedactor({ deterministic });
+    for (const prose of [
+      "Bearer token", "Bearer auth", "Bearer authentication", "Bearer header", "Bearer scheme",
+      "Bearer format", "Bearer credential", "Bearer credentials", "Bearer prefix", "Bearer value",
+      "Bearer string", "Bearer mode", "Bearer type", "Bearer flow", "Bearer authorization",
+      "Bearer example", "Bearer placeholder", "Bearer redacted", "Bearer-token", "Bearer-header",
+      "Bearer bug", "Bearer bug fixes", "Bearer test check", "Bearer redaction logic", "Bearer match pattern",
+    ]) {
+      assert.deepEqual(redactor.redactText(prose), { value: prose, redactions: 0 }, prose);
+    }
+    assert.deepEqual(redactor.redactText("Use Bearer authentication for this endpoint."),
+      { value: "Use Bearer authentication for this endpoint.", redactions: 0 });
+    assert.deepEqual(redactor.redactText("Send the Bearer token in the Authorization header."),
+      { value: "Send the Bearer token in the Authorization header.", redactions: 0 });
+    assert.deepEqual(redactor.redactText("DS-1 Redaction Bearer Fix (AG1)"),
+      { value: "DS-1 Redaction Bearer Fix (AG1)", redactions: 0 });
+  }
+  const redactor = createSecretRedactor();
+  for (const secret of [
+    "Bearer abc123def456", "Bearer synthetic_secret_987654", "Bearer abc123", "Bearer tiny", "Bearer xy",
+    "Bearer sk_live_1234567890abcdef", "Bearer my-secret-token-99",
+    `Bearer ${["eyJ", "hbGciOiJIUzI1NiJ9"].join("")}.${["eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0"].join("")}.abcDEF1234567890`,
+  ]) assert.deepEqual(redactor.redactText(secret), { value: "[REDACTED]", redactions: 1 }, secret);
+  // Existing Basic behavior stays: prose guarded, credentials (including unpadded base64) redacted.
+  assert.deepEqual(redactor.redactText("Basic auth"), { value: "Basic auth", redactions: 0 });
+  assert.deepEqual(redactor.redactText("Basic dXNlcjpwYXNz"), { value: "[REDACTED]", redactions: 1 });
+});
+
+test("Authorization header lines normalize to the AUTH marker instead of a KEY placeholder", () => {
+  for (const input of [
+    "Authorization: Bearer synthetic_secret_987654",
+    "Proxy-Authorization: Bearer synthetic_secret_987654",
+    "Authorization: Bearer token",
+    "Authorization: Basic dXNlcjpwYXNz",
+  ]) {
+    const expected = input.startsWith("Proxy") ? "Proxy-Authorization: [REDACTED]" : "Authorization: [REDACTED]";
+    const redactor = createSecretRedactor();
+    assert.deepEqual(redactor.redactText(input), { value: expected, redactions: 1 }, input);
+    assert.deepEqual(redactor.redactText(expected), { value: expected, redactions: 0 }, input);
+  }
+  // Deterministic (outbound) redaction still normalizes the header and keeps the shared tag.
+  const deterministic = createSecretRedactor({ deterministic: true });
+  const header = deterministic.redactText("Authorization: Bearer synthetic_secret_987654");
+  const bare = deterministic.redactText("Bearer synthetic_secret_987654");
+  assert.match(header.value, /^Authorization: \[REDACTED_KEY_[a-f0-9]{8}\]$/);
+  assert.equal(header.value.split(" ")[1], bare.value);
+  assert.equal(header.redactions, 1);
+  assert.equal(bare.redactions, 1);
+  // A quoted Authorization value still consumes prose words that are literal credentials there.
+  assert.equal(createSecretRedactor().redactText('"Authorization": "Bearer token"').value, '"Authorization": "[REDACTED]"');
+  // Re-redacting an already normalized header keeps a single marker (no `[REDACTED] [REDACTED]`).
+  for (const deterministic of [true, false]) {
+    const redactor = createSecretRedactor({ deterministic });
+    for (const [input, expected] of [
+      ["Authorization: Bearer [REDACTED]", "Authorization: [REDACTED]"],
+      ["Proxy-Authorization: Bearer [REDACTED]", "Proxy-Authorization: [REDACTED]"],
+      ["Authorization: Basic [REDACTED]", "Authorization: [REDACTED]"],
+      ["Authorization: Bearer [REDACTED_KEY_0123abcd]", "Authorization: [REDACTED_KEY_0123abcd]"],
+    ]) {
+      assert.deepEqual(redactor.redactText(input), { value: expected, redactions: 0 }, input);
+      assert.deepEqual(redactor.redactText(expected), { value: expected, redactions: 0 }, input);
+    }
+  }
+});
+
 test("masks environment and namespaced credentials, including escaped quotes and truncated values", () => {
   const redactor = createSecretRedactor();
   const doubleValue = 'fixture-start"private-tail';

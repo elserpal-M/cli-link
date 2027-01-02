@@ -16,7 +16,6 @@ import {
   publishPacket,
 } from "./store.mjs";
 import {
-  acknowledgeMessage,
   addTaskInstruction,
   createTask,
   createWorkflow,
@@ -32,10 +31,8 @@ import {
   recordAgentFailure,
   recoverInterruptedTasks,
   readInbox,
-  receiveTaskInstructions,
   recommendAgent,
   registerAgent,
-  saveTaskCheckpoint,
   setAgentStatus,
   waitForMessage,
 } from "./workflow.mjs";
@@ -187,7 +184,7 @@ register(
 register(
   "cli_link_list_sessions",
   {
-    description: "Prefer native same-app lookup. List shared chats. includeArchived is Codex-only. App receipts or exactLookupStatus: client=antigravity-app, query=full UUID, optional messageId.",
+    description: "Prefer native same-app lookup. Shared chats; full UUID exact. includeArchived: Codex only. Claude/App: exactLookupStatus. App receipts: optional messageId.",
     inputSchema: z.strictObject({
       query: z.string().max(200).optional(),
       client: z.enum(["all", "codex-desktop", "codex-cli", "claude", "antigravity-app", "antigravity-cli"]).optional(),
@@ -475,14 +472,15 @@ register(
 register(
   "cli_link_list_terminals",
   {
-    description: "List CLI windows (brief). summary adds activity, claims, receipts and group owner; full reads native history/config. Target via project + terminalIds. Raise limit if hasMore.",
-    inputSchema: {
+    description: "Managed CLI windows: project + terminalIds. sessionIds: current native UUIDs only, not history. summary adds claims/activity; full reads history/config. Check hasMore.",
+    inputSchema: z.strictObject({
       project: z.string().min(1).max(64).optional(),
       client: z.enum(["all", "claude", "codex", "antigravity"]).optional(),
       limit: z.number().int().min(1).max(2000).default(20),
       terminalIds: z.array(z.string().uuid()).min(1).max(50).optional(),
+      sessionIds: z.array(z.string().uuid()).min(1).max(20).optional(),
       projection: z.enum(["brief", "summary", "full"]).default("brief"),
-    },
+    }),
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   async ({ project, ...options }) => (await import("./terminals.mjs")).listTerminals(root, project, {}, options),
@@ -642,7 +640,7 @@ register(
 register(
   "cli_link_get_handoff",
   {
-    description: "Read checkpoint, results and processes. If requiresFullTaskBeforeAction, call cli_link_get_task first. Process state cannot authorize retry.",
+    description: "Checkpoint, results, processes, local autoHandoff if any. If requiresFullTaskBeforeAction, call cli_link_get_task first. No auto-retry.",
     inputSchema: { project: z.string().min(1).max(64), taskId: z.string().min(1).max(96) },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -693,7 +691,7 @@ register(
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  (input) => receiveTaskInstructions(root, input),
+  async input => (await import("./terminals.mjs")).receiveTerminalTaskInstructions(root, input),
 );
 
 register(
@@ -715,7 +713,7 @@ register(
   },
   async input => {
     const { projection, ...mutation } = input;
-    const task = await saveTaskCheckpoint(root, mutation);
+    const task = await (await import("./terminals.mjs")).saveTerminalTaskCheckpoint(root, mutation);
     return projection === "summary" ? checkpointMutationSummary(task) : task;
   },
 );
@@ -841,7 +839,7 @@ register(
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  async (input) => acknowledgeMessage(root, await nativeMessageScope(input, "agentId")),
+  async input => (await import("./terminals.mjs")).acknowledgeTerminalMessage(root, input),
 );
 
 register(

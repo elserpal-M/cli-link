@@ -84,7 +84,7 @@ npm run build:portable -- --out "D:\Releases\CLI Link" --repository OWNER/REPOSI
 
 `.zip.build.json` 最后写入。若构包中断且缺少这份记录，在同一输出目录重跑原命令即可核对已有 ZIP 和校验和，并补齐内容匹配的那一组。遇到 `EEXIST` 时检查报出的文件名。已有构建记录或同名文件内容不同，可保留原目录并为新候选指定另一个输出目录。交付前将 ZIP 的文件名、大小和 SHA256 分别与构建记录的 `output`、`size` 和 `sha256` 核对，并核对 `.zip.sha256` 中的摘要。强制退出留下的 `.build-*` 临时目录可在原构包进程结束后清理。
 
-获得本次发布许可后，发行标题使用 `CLI Link <版本>`，标签 `v主版本.次版本.补丁版本` 与包内版本一致。小范围测试选择 Pre-release，面向稳定更新器发布时使用正式 Release。两种发行都上传同一构建的三个文件。上传后通过匿名入口重新下载，在下载目录运行 `Get-FileHash -Algorithm SHA256 -LiteralPath '.\cli-link-0.3.110-windows-x64.zip'`（替换为实际文件名），再次核对摘要。
+基于公开仓库当前的 `main` 增量提交并保留已有历史。每次公开更新都使用新的版本号、标签和 Release，已发布的附件保持原样。获得本次发布许可后，发行标题使用 `CLI Link <版本>`，标签 `v主版本.次版本.补丁版本` 与包内版本一致。小范围测试选择 Pre-release，面向稳定更新器发布时使用正式 Release。两种发行都上传同一构建的三个文件。上传后通过匿名入口重新下载，在下载目录运行 `Get-FileHash -Algorithm SHA256 -LiteralPath '.\cli-link-0.3.111-windows-x64.zip'`（替换为实际文件名），再次核对摘要。
 
 新版更新器优先匹配 `cli-link-<版本>-windows-x64.zip`，仅在新名不存在时才查找 `agent-bridge-<版本>-windows-x64.zip`。所选文件名必须恰好匹配一个资产，状态为 `uploaded`，大小在允许范围内，且 GitHub 提供有效的 `sha256:...` 摘要。新名重复或校验不通过时，不会改用旧名。包内 `product=agent-bridge-portable`、配置和数据目录、升级与回退规则保持不变。旧版更新器的限制见[名称与兼容说明](NAMING.zh-CN.md)。
 

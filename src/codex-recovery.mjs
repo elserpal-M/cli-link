@@ -3,6 +3,7 @@ import { watch } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import path from "node:path";
 import { resolveNativeExecutable } from "./cli-installation.mjs";
+import { classifyCodexLimit } from "./codex-relay-rules.mjs";
 import { inspectCodexSession } from "./codex-history.mjs";
 import { codexSessionEnvironment } from "./codex-queue.mjs";
 import { endMetadataInput } from "./process-runner.mjs";
@@ -114,6 +115,10 @@ function codexFailure(info, message, retryableErrors) {
     ? structuredStatus : null);
   if ([401, 402, 403].includes(status)) return { error: "other", recovery: "blocked" };
   if (failure.recovery === "blocked") return failure;
+  // A relay's final limit refusal is not a generic invalid-request retry,
+  // even if a custom retry phrase happens to occur in the same message.
+  if (classifyCodexLimit(message, { codexErrorInfo: info }))
+    return { error: failure.error, recovery: "rejected" };
   if (imageCountLimit(message)) return recoveryBlockReason(message) === null
     ? { error: "imageLimitExceeded", recovery: "rejected" } : { error: "other", recovery: "blocked" };
   if ((!status || status === 409) && sessionBindingInvalidated(message)) return recoveryBlockReason(message) === null
@@ -148,7 +153,7 @@ function codexFailure(info, message, retryableErrors) {
   return failure;
 }
 
-async function recentCompletions(file, onPolicy) {
+async function rolloutTail(file, version) {
   const handle = await open(file, "r");
   try {
     const size = (await handle.stat()).size, start = Math.max(0, size - 65536);
@@ -156,31 +161,100 @@ async function recentCompletions(file, onPolicy) {
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
     const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n");
     if (start) lines.shift();
-    const completions = [], pendingErrors = [];
-    let currentTurnId = null;
-    for (const line of lines) {
-      let entry;
-      try { entry = JSON.parse(line); } catch { continue; }
-      if (entry.type === "event_msg" && entry.payload?.type === "task_started") {
-        currentTurnId = UUID.test(entry.payload.turn_id ?? "") ? entry.payload.turn_id : null;
-        pendingErrors.length = 0;
-      }
-      if (onPolicy && entry.type === "event_msg" && entry.payload?.type === "error") {
-        const code = policyRejection(entry.payload.codex_error_info, entry.payload.message);
-        if (code && Number.isFinite(Date.parse(entry.timestamp))) {
-          const row = { code, at: entry.timestamp, reason: policyReason(entry.payload.codex_error_info, entry.payload.message),
-            turnId: UUID.test(entry.payload.turn_id ?? "") ? entry.payload.turn_id : currentTurnId };
-          if (row.turnId) await onPolicy(row); else pendingErrors.push(row);
-        }
-      }
-      if (entry.type !== "event_msg" || entry.payload?.type !== "task_complete" || !UUID.test(entry.payload.turn_id ?? "")) continue;
-      const completedAt = Date.parse(entry.timestamp);
-      if (Number.isFinite(completedAt)) completions.push({ turnId: entry.payload.turn_id, completedAt });
-      for (const row of pendingErrors.splice(0)) await onPolicy({ ...row, turnId: entry.payload.turn_id });
-      currentTurnId = null;
+    if (version) {
+      const after = await handle.stat();
+      if (bytesRead !== buffer.length || version !== [after.size, after.mtimeMs, after.ctimeMs].join(":")) throw fail();
     }
-    return completions;
+    return lines;
   } finally { await handle.close(); }
+}
+
+// A short-lived App Server may reconstruct an incomplete turn as interrupted
+// with no completion time. Only an owned, stable rollout can prove its end.
+// Read a bounded tail even for sessions too large for a full metrics pass.
+export async function readCodexRolloutEnd(session) {
+  const file = session?.files?.length === 1 && session.files[0];
+  if (!file?.version || session.state !== "saved" || !UUID.test(session.id)) return null;
+  const lines = await rolloutTail(file.file, file.version);
+  let pending, pendingError, end;
+  const settled = new Set();
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { return null; }
+    const row = entry?.payload;
+    if (entry?.type === "session_meta" && row?.id !== session.id) return null;
+    if (!["event_msg", "turn_context"].includes(entry?.type)) continue;
+    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+    if (row.thread_id != null && row.thread_id !== session.id
+      || entry.thread_id != null && entry.thread_id !== session.id) continue;
+    if (row.turn_id != null && entry.turn_id != null && row.turn_id !== entry.turn_id) return null;
+    const type = entry.type === "event_msg" ? row.type : entry.type;
+    const id = row.turn_id ?? entry.turn_id;
+    if (type === "thread_rolled_back") { pending = pendingError = end = null; continue; }
+    if (settled.has(id)) continue;
+    if (["task_started", "turn_started", "turn_context", "user_message"].includes(type)) {
+      pending = id ?? pending;
+      pendingError = end = null;
+      continue;
+    }
+    if (pending && id && id !== pending) continue;
+    if (type === "error") {
+      // Some CLIs emit a separate error before the terminal event. An error
+      // alone never settles a turn, and an unbound error cannot be inherited.
+      const owner = id ?? pending;
+      if (UUID.test(owner ?? "")) {
+        pendingError = { id: owner, row, entry };
+        end = null;
+      }
+      continue;
+    }
+    if (!["task_complete", "turn_aborted"].includes(type)) continue;
+    const completedAt = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+    const turnId = id ?? pending;
+    const prior = pendingError?.id === turnId ? pendingError : null;
+    pending = pendingError = end = null;
+    // Legacy undated receipts prove nothing, but a later dated turn still can.
+    if (typeof turnId !== "string" || !UUID.test(turnId) || !Number.isFinite(completedAt)
+      || [row.status, entry.status].some(value => value != null && !["completed", "failed", "interrupted", "aborted"].includes(value))) continue;
+    const error = row.error ?? entry.error;
+    const failed = error || row.status === "failed" || entry.status === "failed"
+      || prior && row.last_agent_message === null && row.status == null && entry.status == null;
+    const status = type === "turn_aborted" ? "interrupted" : failed ? "failed" : "completed";
+    const limit = error != null ? classifyCodexLimit(error, row, entry)
+      : prior && status !== "completed" ? classifyCodexLimit(prior.row.error ?? prior.row, prior.row, prior.entry, row, entry) : null;
+    end = { id: turnId, completedAt, status, limit };
+    settled.add(turnId);
+  }
+  return end;
+}
+
+async function recentCompletions(file, onPolicy) {
+  const lines = await rolloutTail(file);
+  const completions = [], pendingErrors = [];
+  let currentTurnId = null;
+  for (const line of lines) {
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (entry.type === "event_msg" && entry.payload?.type === "task_started") {
+      currentTurnId = UUID.test(entry.payload.turn_id ?? "") ? entry.payload.turn_id : null;
+      pendingErrors.length = 0;
+    }
+    if (onPolicy && entry.type === "event_msg" && entry.payload?.type === "error") {
+      const code = policyRejection(entry.payload.codex_error_info, entry.payload.message);
+      if (code && Number.isFinite(Date.parse(entry.timestamp))) {
+        const row = { code, at: entry.timestamp, reason: policyReason(entry.payload.codex_error_info, entry.payload.message),
+          turnId: UUID.test(entry.payload.turn_id ?? "") ? entry.payload.turn_id : currentTurnId };
+        if (row.turnId) await onPolicy(row); else pendingErrors.push(row);
+      }
+    }
+    if (entry.type !== "event_msg" || entry.payload?.type !== "task_complete" || !UUID.test(entry.payload.turn_id ?? "")) continue;
+    const completedAt = Date.parse(entry.timestamp);
+    if (Number.isFinite(completedAt)) completions.push({ turnId: entry.payload.turn_id, completedAt });
+    for (const row of pendingErrors.splice(0)) await onPolicy({ ...row, turnId: entry.payload.turn_id });
+    currentTurnId = null;
+  }
+  return completions;
 }
 
 async function preciseCompletion(record, turn) {
@@ -271,13 +345,17 @@ export async function readCodexRecoveryTurn(record, deps = {}, beforeRead) {
       || pathKey(thread.cwd) !== pathKey(record.cwd) || thread.archived) throw fail();
     if (beforeRead && !await beforeRead()) return null;
     if (deps.requireEmptyQueue) {
+      if (thread.status?.type === "active") return null;
       const queue = await request("thread/queue/list", { threadId: record.nativeSessionId, limit: 1 });
       if (!Array.isArray(queue?.data) || queue.data.length || queue.nextCursor) return null;
     }
     const page = await request("thread/turns/list", { threadId: record.nativeSessionId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
     if (!Array.isArray(page?.data) || page.data.length > 1) throw fail();
     const turn = page.data[0];
-    if (!turn) return null;
+    // An absent metadata turn is NOT an empty-queue receipt. Only expose this
+    // distinction to the window-exit check after proving the native queue empty.
+    if (!turn) return deps.windowExit && deps.requireEmptyQueue && !page.data.length && !page.nextCursor
+      && ["idle", "notLoaded"].includes(thread.status?.type) ? { status: "empty" } : null;
     if (!UUID.test(turn.id ?? "") || !statuses.has(turn.status) || turn.itemsView !== "notLoaded"
       || !Array.isArray(turn.items) || turn.items.length) throw fail();
     return { id: turn.id, status: turn.status, ...(controlledCodexRun(record) ? { source: "owned_live_server" } : {}),

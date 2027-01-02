@@ -21,7 +21,8 @@ export function createDemoPreview({ iconsPath = path.join(workspace, "node_modul
     if (pathname.startsWith("/api/")) return send(403, "No service APIs are connected to this preview.");
     try {
       if (pathname === "/__preview/preview.css") return send(200, previewCss, "text/css; charset=utf-8");
-      const extras = { "/__preview/boot.js": "scripts/ui-preview-browser.js", "/__preview/data.mjs": "fixtures/ui-preview-data.mjs" };
+      const extras = { "/__preview/boot.js": "scripts/ui-preview-browser.js", "/__preview/data.mjs": "fixtures/ui-preview-data.mjs",
+        "/codex-relay-rules.js": "src/codex-relay-rules.mjs", "/recovery-errors.mjs": "src/recovery-errors.mjs" };
       let file;
       const before = comparison && new URL(request.url, "http://127.0.0.1").searchParams.get("version") === "before";
       if (before && pathname === "/app.js") file = comparison.app;

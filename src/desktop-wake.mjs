@@ -21,6 +21,7 @@ import { createObservedCatalogReader } from "./codex-routes.mjs";
 import { recordGuardIncident } from "./guard-incidents.mjs";
 import { launchCodexDesktop } from "./desktop-launch.mjs";
 import { retiredWorkIds } from "./work-delete-plan.mjs";
+import { codexRelayReview, readCodexRelayHandoff } from "./codex-relay-observer.mjs";
 
 const PROJECT = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const ID = /^[a-z0-9][a-z0-9._-]{0,95}$/i;
@@ -489,6 +490,8 @@ function rememberRecoveryFailure(recovery, thread, checked, settings, state, cod
   const previous = recovery.lastFailure?.turnId === turn.id ? recovery.lastFailure : null;
   const observation = {
     threadState: thread.state ?? null, failureKind: turn.failureKind ?? null,
+    ...(turn.failureKind === "policy_rejection" && Number.isFinite(Date.parse(turn.failureAt))
+      ? { policyAtMs: Date.parse(turn.failureAt) } : {}),
     needsAttention: thread.needsAttention === true, archived: thread.archived ?? null,
     state, code, attempts: recovery.attempts ?? 0,
     nextAttemptAt: recovery.nextAttemptAt ?? null,
@@ -642,6 +645,10 @@ async function recoverLockedBinding(root, input, deps, file, observationOnly = f
         || stop && stop.revision === current.revision && stop.threadId === current.threadId && stop.turnId === turn.id))
         return await interrupted();
       if (thread.needsAttention) return await observe("waiting_for_user", "desktop_attention_required");
+      // A known refusal is actionable even when Desktop reports systemError.
+      // Leave a pending manual receipt and an already running turn alone.
+      if (!manual && !pendingReceipt && thread.state !== "active" && turn?.status === "failed" && turn.failureKind === "policy_rejection")
+        return await hold("waiting_for_user", "desktop_policy_rejection");
       if (!recoveryTargetAvailable(thread, manual)) return await (turn?.status === "failed" && !canRecover(turn)
         ? hold("unavailable", "desktop_target_unavailable") : observe("unavailable", "desktop_target_unavailable"));
       // Never reset a failure episode merely because the retry is now active.
@@ -904,6 +911,41 @@ export async function desktopDisplayOwners(root, bindings) {
   }))).filter(Boolean);
 }
 export const readDesktopWake = (root, { project, agentId }) => loadView(bindingFile(root, project, agentId));
+
+// Explicit host action only. Do not connect to Desktop, follow a successor,
+// hold the wake lock during I/O or infer consent from an enabled guard.
+export async function reviewDesktopHandoff(root, { project, agentId, threadId, turnId, expectedRevision } = {}, deps = {}) {
+  const blocked = reason => ({ status: "blocked", stage: "review", reason, retryable: false });
+  const { handoffOwner, codexRelayFetch } = deps;
+  if (handoffOwner !== "codex-relay" || typeof codexRelayFetch !== "function") return blocked("handoff_disabled");
+  if (![project, agentId, threadId, turnId].every(id => typeof id === "string" && id)
+    || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) return blocked("invalid_handoff_plan");
+  const snapshot = async () => {
+    const binding = await load(bindingFile(root, project, agentId));
+    const recovery = binding?.recovery;
+    if (!binding || binding.project !== project || binding.agentId !== agentId || binding.revision !== expectedRevision
+      || binding.threadId !== threadId || binding.context?.threadId !== threadId
+      || ["archived", "deleted"].includes(binding.lifecycle?.state)
+      || recovery?.enabled !== true || recovery.state !== "waiting_for_user" || recovery.heldCode !== "desktop_other_failure"
+      || recovery.code !== recovery.heldCode || binding.handoffOwner !== undefined && binding.handoffOwner !== handoffOwner
+      || recovery.heldTurnId !== turnId || recovery.lastFailure?.turnId !== turnId
+      || binding.lastResultTurnId === turnId || recovery.lastAttempt?.turnId === turnId
+      || ["sending", "uncertain"].includes(recovery.lastAttempt?.state)
+      || Object.values(binding.deliveries).some(row => ["sending", "uncertain"].includes(row.state)
+        || row.state === "sent" && row.sourceTurnId === turnId)) return null;
+    const owner = await load(targetFile(root, threadId));
+    if (owner?.project !== project || owner.agentId !== agentId || deps.signal?.aborted) return null;
+    return JSON.stringify([contextHome(binding.context) ?? binding.context.goalControl?.homeDirectory, recoveryActionState(binding)]);
+  };
+  try {
+    const before = await snapshot();
+    if (!before) return blocked("receipt_unconfirmed");
+    const report = await readCodexRelayHandoff({ handoffOwner, sessionId: threadId, turnId }, { fetch: codexRelayFetch, signal: deps.signal });
+    if (await snapshot() !== before) return blocked("observation_changed");
+    return codexRelayReview(report);
+  } catch { return blocked("receipt_unconfirmed"); }
+}
+
 export async function readDesktopDelivery(root, { project, agentId, threadId, receiptId, source, turnId, itemId }) {
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   if (!uuid.test(threadId ?? "") || receiptId !== undefined && !uuid.test(receiptId)

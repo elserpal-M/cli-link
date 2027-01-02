@@ -808,6 +808,8 @@
 :root[data-layout="topbar"] .dashboard-page .record-detail-sheet .disclosure { padding: 0; }
 :root[data-layout="topbar"] .record-detail-sheet .disclosure > summary { min-height: 50px; font-weight: 400; }
 :root[data-layout="topbar"] .record-detail-sheet .disclosure-body { padding: 4px 0 18px; }
+:root[data-layout="topbar"] .dashboard-page .record-detail-sheet [data-handoff-task] > .section-label { margin: 18px 0 4px; }
+:root[data-layout="topbar"] .record-detail-sheet [data-handoff-task] > .muted { margin: 10px 0; font-size: 15px; }
 :root[data-layout="topbar"] .record-detail-sheet .result-reference { grid-template-columns: 5em minmax(0,1fr) 32px; }
 :root[data-layout="topbar"] .record-detail-sheet .evidence { background: transparent; border: 0; padding: 0; font-family: var(--font); }
 /* Lines connect recorded events within one task, never independent tasks. */

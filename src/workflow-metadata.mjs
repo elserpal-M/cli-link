@@ -5,6 +5,20 @@ import { currentHookBudget } from "./hook-budget.mjs";
 // Discovery and registration checks need identities, not saved transcripts.
 // Task execution and message delivery still use the full transaction snapshot.
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+// Saving a checkpoint advances its sequence without consuming a task
+// revision. Never treat a carried-over checkpoint as the current attempt's.
+export function currentCheckpointSequence(task) {
+  const checkpoint = task.checkpoint;
+  if (checkpoint == null) return task.checkpointSequence ?? null;
+  if (checkpoint.attempt !== task.attempts || checkpoint.execution?.startedAt !== task.execution?.startedAt) return null;
+  const execution = checkpoint.execution;
+  if (!execution || checkpoint.agentId !== task.assignedAgentId || execution.agentId !== task.assignedAgentId
+    || execution.attempt !== task.attempts || execution.agentType !== task.execution?.agentType
+    || execution.runtime !== task.execution?.runtime || !Number.isSafeInteger(checkpoint.sequence) || checkpoint.sequence < 1)
+    return 0; // An inconsistent current checkpoint cannot authorize a transition.
+  return checkpoint.sequence;
+}
+
 const taskFields = ["id", "project", "kind", "title", "status", "assignedAgentId", "targetAgentId", "replyToAgentId",
   "summary", "nextAction", "attempts", "maxAttempts", "reviewDecision", "revision", "createdAt", "updatedAt", "cwd",
   "baseCommit", "workspaceSnapshot", "lastPacketId", "workflowId", "parentTaskId", "reviewTaskId", "priority",
@@ -12,6 +26,7 @@ const taskFields = ["id", "project", "kind", "title", "status", "assignedAgentId
 const recordProjections = {
   tasks: task => task && ({
     ...pick(task, taskFields),
+    ...(task.checkpoint != null ? { checkpointSequence: currentCheckpointSequence(task) } : {}),
     ...(task.status === "blocked" && Array.isArray(task.continuationRequests) && task.continuationRequests.length
       ? { continuationRequests: task.continuationRequests.slice(-1).map(item => item && pick(item, ["taskRevision"])) } : {}),
     ...(Object.hasOwn(task, "needsInput") ? { needsInput: task.needsInput && typeof task.needsInput === "object" ? {} : task.needsInput } : {}),

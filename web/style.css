@@ -1293,9 +1293,17 @@ select {
 .diagnostic-dialog select { max-width: 100%; }
 .diagnostic-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
 .diagnostic-actions select { flex: 1; min-width: 150px; max-width: 100%; }
+.handoff-rule-test { flex: 1 1 100%; min-width: 0; }
+.handoff-rule-test textarea { display: block; width: 100%; resize: vertical; }
+.handoff-rule-test .diagnostic-status { margin: 8px 0 0; }
 .diagnostic-toggle { display: inline-flex; gap: 6px; align-items: center; font-size: var(--fs-ui, 13px); cursor: pointer; }
 .diagnostic-windows { max-height: 28vh; }
 .diagnostic-records { min-width: 0; margin-top: 20px; }
+.terminal-sheet-panel[data-terminal-tab="diagnostics"] > .diagnostic-actions { margin: 0; min-width: 0; }
+.terminal-sheet-panel[data-terminal-tab="diagnostics"] > .diagnostic-records,
+.terminal-sheet-panel[data-terminal-tab="diagnostics"] > .diagnostic-records > .diagnostic-status:first-child { margin-top: 0; }
+.diagnostic-records > .diagnostic-actions > select { flex: 1 1 180px; }
+.diagnostic-records > .diagnostic-actions > button { flex: 0 0 auto; }
 .diagnostic-info p { margin: 8px 0; }
 .diagnostic-path { display: block; overflow-wrap: anywhere; font-size: var(--fs-ui, 12px); }
 .diagnostic-list { display: grid; gap: 12px; margin-top: 16px; }
@@ -1319,5 +1327,7 @@ select {
   .diagnostic-dialog { padding: 14px; }
   .diagnostic-dialog .recovery-guard-search > * { flex: 1 1 100%; width: 100%; }
   .diagnostic-actions > button { flex: 1 1 120px; }
+  .diagnostic-records > .diagnostic-actions > select { flex-basis: 100%; order: -1; }
+  .diagnostic-records > .diagnostic-actions > button { flex: 1 1 auto; }
 }
 #native-approvals { margin-bottom: 16px; }

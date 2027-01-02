@@ -1,6 +1,7 @@
 import "./support/test-temp.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -108,10 +109,19 @@ test("batched lifecycle reads keep the target owner's profile when the same conv
   }));
   f.deps.readDesktopLifecycle = async () => ({ state: "present", row: f.deps.codexRows()[0] });
   f.deps.recoveryChannel = ({ desktopHome }) => ({ id: desktopHome === ownHome ? "owner-channel" : "other-channel", name: "Synthetic", agentType: "codex" });
+  for (const profile of [ownHome, oldHome]) {
+    await mkdir(profile);
+    const db = new DatabaseSync(path.join(profile, "goals_1.sqlite"));
+    try {
+      db.exec("CREATE TABLE thread_goals(thread_id TEXT PRIMARY KEY, status TEXT, updated_at_ms INTEGER)");
+      db.prepare("INSERT INTO thread_goals VALUES (?, ?, 1000)").run(threadId, profile === ownHome ? "active" : "blocked");
+    } finally { db.close(); }
+  }
   const listed = await listRecoverySessions(f.root, { project: f.project, client: "codex-desktop" }, f.deps);
   assert.equal(listed.sessions.length, 1);
   assert.equal(listed.sessions[0].revision, binding.revision);
   assert.equal(listed.sessions[0].channel.id, "owner-channel");
+  assert.equal(listed.sessions[0].goalStatus, undefined, "a retired binding cannot supply the Goal status");
 });
 
 test("confirmed archive and deletion close both controls, hide inactive rows, and do not rearm after restoration", async t => {

@@ -12,7 +12,8 @@ import { customRetryRule, policyRejection, policyReason } from "../src/recovery-
 import { createDashboard } from "../src/dashboard.mjs";
 
 test("policy refusals remain blocked across clients and literal custom retry rules", () => {
-  const messages = ["cyber policy", "cyber_policy", "misalignment policy violation", "content_filter", "safety policy", "policy_violation"];
+  const messages = ["cyber policy", "cyber_policy", "misalignment policy violation", "content_filter", "safety policy", "policy_violation",
+    "Invalid prompt: your prompt was flagged as potentially violating our usage policy."];
   for (const value of messages) {
     const message = `HTTP 429: ${value} PRIVATE request body`;
     assert.ok(policyRejection(null, message));
@@ -25,6 +26,9 @@ test("policy refusals remain blocked across clients and literal custom retry rul
     assert.equal(latestTurnEvidence({ turns: [{ id: "turn", status: "completed", items: [{ type: "agentMessage", text: message }] }] }).failureKind, null);
   }
   assert.equal(policyRejection(null, "discuss cyber security tooling"), null);
+  assert.equal(policyRejection(null, "Invalid prompt: missing an input field"), null);
+  assert.equal(policyRejection(null, "Please review our usage policy"), null);
+  assert.equal(policyRejection(null, "The message was flagged by a local rule"), null);
 });
 
 test("durable per-window records deduplicate, retain their route after a later task and expose no private error", async () => {

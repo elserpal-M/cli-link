@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
+import { settledHandoffTurn } from "./codex-handoff-parity.mjs";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { readFile, writeFile, unlink } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 // Only an owned server used by the TUI can control that TUI's turn. A metadata
 // helper with the same CODEX_HOME is a different server and is never a fallback.
@@ -93,6 +95,214 @@ export async function inspectCodexLiveTurn(record, deps = {}) {
     return { source: "owned_live_server", threadId: thread.id, threadStatus: thread.status.type,
       id: turn.id, status: turn.status, controlId: record.nativeControl.id };
   }, deps);
+}
+
+// A handoff requires an idle thread and an empty queue on the same owned
+// server. This snapshot still has to be rechecked before any stop is committed.
+export async function inspectCodexHandoffTurn(record, deps = {}) {
+  if (!record || !controlledCodexRun(record)) fail("native_control_unsupported");
+  const { id: terminalId, runId, nativeSessionId: sessionId, nativeControl: control } = record;
+  const { id: controlId, pid } = control;
+  if (![terminalId, runId, sessionId, controlId].every(id => UUID.test(id ?? ""))
+    || !Number.isSafeInteger(pid) || pid <= 0 || pid !== record.cliPid || typeof record.cwd !== "string")
+    fail("native_control_changed");
+
+  return (deps.withLiveControl ?? withCodexLiveControl)(record, async request => {
+    const identity = { terminalId, runId, sessionId };
+    const verifyIdle = async () => {
+      const response = await request("thread/read", { threadId: sessionId, includeTurns: false });
+      if (response?.partial === true) fail("native_control_changed");
+      verifyControlThread(record, response?.thread, ["idle"]);
+    };
+    await verifyIdle();
+    const queue = await request("thread/queue/list", { threadId: sessionId, limit: 1 });
+    if (!Array.isArray(queue?.data) || queue.data.length > 1 || queue.partial === true
+      || queue.nextCursor != null && (typeof queue.nextCursor !== "string" || !queue.nextCursor)) fail("native_control_changed");
+    if (queue.data.length || queue.nextCursor) return { ...identity, queueEmpty: false };
+    if (!emptyHandoffPage(queue)) fail("native_control_changed");
+
+    const page = await request("thread/turns/list", { threadId: sessionId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
+    if (!Array.isArray(page?.data) || page.data.length !== 1 || page.partial === true) fail("native_control_changed");
+    const turn = page.data[0];
+    const startedAt = Number.isFinite(turn?.startedAt) ? turn.startedAt * 1000 : null;
+    // Reconstructed failures may omit the end time. Only the same verified
+    // limit stop may supply it; settledHandoffTurn still binds ID and status.
+    const stop = deps.limitStop;
+    const completedAt = typeof turn?.completedAt === "number" ? turn.completedAt * 1000
+      : turn?.completedAt == null && stop && (turn?.startedAt == null || startedAt !== null && startedAt <= stop.completedAt)
+        ? stop.completedAt : null;
+    if (!UUID.test(turn?.id ?? "") || !settledHandoffTurn({ ...turn, completedAt }, deps.limitStop) || turn.itemsView !== "notLoaded"
+      || !Array.isArray(turn.items) || turn.items.length || !Number.isSafeInteger(completedAt) || completedAt <= 0)
+      fail("native_control_changed");
+    await verifyIdle();
+    return { ...identity, queueEmpty: true, turn: { source: "owned_live_server", threadId: sessionId,
+      threadStatus: "idle", id: turn.id, status: turn.status, controlId, completedAt,
+      ...(Number.isSafeInteger(startedAt) && startedAt > 0 && startedAt <= completedAt ? { startedAt } : {}) } };
+  }, deps);
+}
+
+// v2 requires a null next cursor at the end. A missing cursor or a
+// truncated empty page cannot prove there is no outstanding work.
+function emptyHandoffPage(page) {
+  return Array.isArray(page?.data) && !page.data.length && page.nextCursor === null
+    && page.prevCursor == null && page.backwardsCursor == null && page.partial !== true;
+}
+
+// Older replies omit threadId. An explicit identity cannot be overwritten
+// with the requested one when converting native rows into handoff evidence.
+const conflictingThread = (row, threadId) => row?.threadId != null && row.threadId !== threadId;
+
+function verifyHandoffTarget(record) {
+  if (!controlledCodexRun(record) || ![record.id, record.runId, record.nativeSessionId, record.nativeControl.id]
+    .every(value => typeof value === "string" && UUID.test(value))
+    || !Number.isSafeInteger(record.cliPid) || record.cliPid < 1 || record.cliPid !== record.nativeControl.pid
+    || typeof record.cwd !== "string" || !path.isAbsolute(record.cwd)) fail("native_control_changed");
+}
+
+function verifyTargetThread(record, reply, states) {
+  const thread = reply?.thread;
+  verifyControlThread(record, thread, states);
+  if (conflictingThread(reply, record.nativeSessionId) || conflictingThread(thread, record.nativeSessionId)
+    || reply.partial === true || thread.turns?.length || thread.forkedFromId || thread.parentThreadId
+    || thread.attachedToThreadId || thread.ephemeral) fail("native_control_changed");
+}
+
+// A fresh target has no prior turns at all. Check this through its own
+// control connection, never the stopped source's endpoint or a history helper.
+export async function inspectCodexHandoffTarget(record, { withLiveControl, observe, signal }) {
+  verifyHandoffTarget(record);
+  const threadId = record.nativeSessionId;
+  return withLiveControl(record, async request => {
+    const idle = async () => {
+      signal.throwIfAborted();
+      const reply = await request("thread/read", { threadId, includeTurns: false });
+      verifyTargetThread(record, reply, ["idle"]);
+      // An idle thread need not accept direct input. This is a preflight
+      // requirement only: the destination may be busy at readback.
+      if (reply.thread.canAcceptDirectInput !== true) fail("native_control_changed");
+    };
+    await idle();
+    signal.throwIfAborted();
+    const proof = observe && await observe(request);
+    signal.throwIfAborted();
+    const queue = await request("thread/queue/list", { threadId, limit: 1 });
+    if (!emptyHandoffPage(queue) || conflictingThread(queue, threadId)) fail("native_control_changed");
+    signal.throwIfAborted();
+    const turns = await request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
+    if (!emptyHandoffPage(turns) || conflictingThread(turns, threadId)) fail("native_control_changed");
+    await idle();
+    signal.throwIfAborted();
+    return { empty: true, proof };
+  });
+}
+
+// Never release the checked connection and re-resolve a destination for
+// queue/add. Host return values cannot substitute for the verified callback.
+export async function withCodexHandoffTarget(record, { withLiveControl, observe, signal }, work) {
+  verifyHandoffTarget(record);
+  let open = true, entered = false, submitted = false, confirmed = false;
+  const check = async request => {
+    let checked;
+    try {
+      checked = await inspectCodexHandoffTarget(record, { withLiveControl: (_, read) => read(request), observe, signal });
+    } catch (error) {
+      // Return a preflight refusal only before the sender has been invoked.
+      if (error?.code === "native_control_changed") return false;
+      throw error;
+    }
+    if (!open) return false;
+    const queue = async ({ clientUserMessageId, prompt }) => {
+      if (!open || submitted || !observe || signal.aborted) return false;
+      submitted = true;
+      const result = await request("thread/queue/add", { threadId: record.nativeSessionId, clientUserMessageId,
+        input: [{ type: "text", text: prompt, text_elements: [] }] });
+      const item = result?.queuedSubmission;
+      if (signal.aborted || result?.partial === true || conflictingThread(result, record.nativeSessionId)
+        || conflictingThread(item, record.nativeSessionId) || !UUID.test(item?.id ?? "") || item.clientUserMessageId !== clientUserMessageId
+        || handoffText(item.input) !== prompt) return false;
+      return { queueId: item.id };
+    };
+    confirmed = await work(checked.proof, queue) === true;
+    return confirmed;
+  };
+  try {
+    await withLiveControl(record, request => {
+      if (!open || entered || signal.aborted) return false;
+      entered = true;
+      const operation = check(request);
+      operation.catch(() => {}); // A host can abandon the callback.
+      return operation;
+    });
+  } finally { open = false; }
+  return confirmed;
+}
+
+// Only a single, literal text input can be the instruction sent by the
+// handoff executor. Do not concatenate fragments or strip attachments.
+function handoffText(parts) {
+  const part = Array.isArray(parts) && parts.length === 1 && parts[0];
+  if (part?.type !== "text" || typeof part.text !== "string" || !Array.isArray(part.text_elements)
+    || part.text_elements.length) fail("native_control_changed");
+  return part.text;
+}
+
+// App-server v2 uses clientUserMessageId/input in the queue and clientId/content
+// on the first user item. The executor compares both ID and text in memory.
+// Never return the rest of the thread, assistant items, error or settings.
+export async function readCodexHandoffDelivery(record, { withLiveControl, signal }) {
+  verifyHandoffTarget(record);
+  signal.throwIfAborted();
+  const threadId = record.nativeSessionId;
+  const identity = { source: "owned_live_server", terminalId: record.id, runId: record.runId,
+    sessionId: threadId, controlId: record.nativeControl.id };
+  return withLiveControl(record, async request => {
+    const read = async (method, options) => {
+      signal.throwIfAborted();
+      const reply = await request(method, { threadId, ...options });
+      signal.throwIfAborted();
+      if (!reply || reply.partial === true || conflictingThread(reply, threadId)) fail("native_control_changed");
+      return reply;
+    };
+    const verify = async () => verifyTargetThread(record, await read("thread/read", { includeTurns: false }), ["idle", "active"]);
+    const single = (page, allowTurnAnchor = false) => {
+      // A backwards anchor on the oldest actual turn is not a continuation
+      // page. Neither an empty result nor a queue can have such an anchor.
+      const anchor = page.backwardsCursor;
+      if (!Array.isArray(page.data) || page.data.length > 1 || page.nextCursor !== null || page.prevCursor != null
+        || anchor != null && !(allowTurnAnchor && page.data.length && typeof anchor === "string" && anchor.trim())
+        || page.data.length && (!UUID.test(page.data[0]?.id ?? "") || conflictingThread(page.data[0], threadId)))
+        fail("native_control_changed");
+      return page.data[0];
+    };
+    const queue = async () => {
+      const item = single(await read("thread/queue/list", { limit: 1 }));
+      if (!item) return null;
+      if (!UUID.test(item.clientUserMessageId ?? "")) fail("native_control_changed");
+      return { id: item.id, clientUserMessageId: item.clientUserMessageId, text: handoffText(item.input), threadId, status: "queued" };
+    };
+    await verify();
+    const firstQueuedTurn = await queue();
+    const turn = single(await read("thread/turns/list",
+      { limit: 1, sortDirection: "asc", itemsView: "summary", deferImages: true }), true);
+    if (!isDeepStrictEqual(firstQueuedTurn, await queue())) fail("native_control_changed");
+    await verify();
+    if (!turn) return { ...identity, firstTurn: null, firstQueuedTurn };
+    if (firstQueuedTurn || turn.itemsView !== "summary" || !Array.isArray(turn.items)
+      || turn.items.slice(1).some(item => item?.type === "userMessage")) fail("native_control_changed");
+    const message = turn.items[0];
+    if (message?.type !== "userMessage" || conflictingThread(message, threadId)
+      || !UUID.test(message.id ?? "") || !UUID.test(message.clientId ?? ""))
+      fail("native_control_changed");
+    return { ...identity, firstTurn: { id: turn.id, threadId, status: turn.status,
+      items: [{ type: "userMessage", id: message.id, clientUserMessageId: message.clientId, text: handoffText(message.content) }] } };
+  });
+}
+
+export function ownedIdleHandoffTurn(record, turn) {
+  return controlledCodexRun(record) && UUID.test(record.nativeControl.id ?? "")
+    && Number.isSafeInteger(record.cliPid) && record.cliPid > 0 && record.nativeControl.pid === record.cliPid
+    && turn?.source === "owned_live_server" && turn.controlId === record.nativeControl.id
+    && turn.threadId === record.nativeSessionId && turn.threadStatus === "idle" && UUID.test(turn.id ?? "");
 }
 
 export async function interruptCodexLiveTurn(record, target, deps = {}) {

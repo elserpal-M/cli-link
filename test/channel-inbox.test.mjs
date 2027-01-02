@@ -19,7 +19,7 @@ import { addTaskInstruction, acknowledgeMessage, claimTask, createTask, getTask,
 const PROJECT = "inbox-fixture";
 const AGENT = "terminal-claude-inbox";
 
-async function fixture(t) {
+async function fixture(t, agentType = "claude") {
   const directory = await mkdtemp(path.join(os.tmpdir(), "bridge-channel-inbox-"));
   t.after(() => {
     assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
@@ -32,12 +32,12 @@ async function fixture(t) {
   const write = async (patch = {}) => {
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, JSON.stringify({
-      schemaVersion: 1, id: terminalId, project: PROJECT, agentType: "claude", agentId: AGENT,
+      schemaVersion: 1, id: terminalId, project: PROJECT, agentType, agentId: AGENT,
       runId, autoReceive: true, status: "running", ...patch,
     }));
   };
   await write();
-  await registerAgent(root, { project: PROJECT, agentId: AGENT, agentType: "claude", runtime: "external" });
+  await registerAgent(root, { project: PROJECT, agentId: AGENT, agentType, runtime: "external" });
   const identity = { project: PROJECT, agentId: AGENT, terminalId, runId, pollMs: 250 };
   return { root, terminalId, runId, identity, file, write };
 }
@@ -79,7 +79,8 @@ test("session-pinned scheduled mail is filtered before paging and never enters a
 
 test("native MCP reads, waits, next-work and acknowledgement respect pinned mail with auto-receive disabled", async t => {
   const f = await fixture(t), sessionId = randomUUID();
-  await f.write({ nativeSessionId: sessionId });
+  const processes = { runnerPid: process.ppid, cliPid: process.pid };
+  await f.write({ ...processes, nativeSessionId: sessionId });
   const old = await sendMessage(f.root, { project: PROJECT, fromAgentId: "controller", toAgentId: AGENT,
     targetSessionId: randomUUID(), body: "Old synthetic instruction" });
   const current = await sendMessage(f.root, { project: PROJECT, fromAgentId: "controller", toAgentId: AGENT,
@@ -112,9 +113,54 @@ test("native MCP reads, waits, next-work and acknowledgement respect pinned mail
   assert.equal(stale.isError, true, "a superseded run must not fall back to unfiltered mail");
   assert.equal((await ack(old.id)).isError, true);
   assert.equal((await readMessages(f.root, { project: PROJECT, toAgentId: AGENT })).some(value => value.id === old.id), true);
-  await f.write({ nativeSessionId: old.targetSessionId });
+  await f.write({ ...processes, nativeSessionId: old.targetSessionId });
   assert.equal((await call("cli_link_ack_message", { agentId: AGENT, messageId: old.id })).status, "acked");
 });
+
+for (const agentType of ["codex", "claude", "antigravity"]) {
+  test(`native mailbox binds acknowledgement to the live ${agentType} launch before task pickup`, async t => {
+    const f = await fixture(t, agentType), sessionId = randomUUID(), other = "other-agent";
+    const running = { runnerPid: process.ppid, cliPid: process.pid, nativeSessionId: sessionId };
+    await f.write(running);
+    if (agentType !== "claude") assert.equal(await verifyOwnedRun(f.root, f.identity), null);
+    const mail = (toAgentId, targetSessionId) => sendMessage(f.root, { project: PROJECT, fromAgentId: "sender",
+      toAgentId, targetSessionId, body: "Synthetic mail" });
+    const current = await mail(AGENT, sessionId), general = await mail(AGENT), different = await mail(other);
+    const client = new Client({ name: "native-mail", version: "1" });
+    t.after(() => client.close());
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve("src/server.mjs")],
+      env: { ...process.env, KELIVO_BRIDGE_ROOT: f.root, KELIVO_BRIDGE_PROJECT: PROJECT, KELIVO_BRIDGE_AGENT_ID: AGENT,
+        KELIVO_BRIDGE_TERMINAL_ID: f.terminalId, KELIVO_BRIDGE_RUN_ID: f.runId, KELIVO_BRIDGE_AUTO_RECEIVE: "0" } }));
+    const call = (name, args) => client.callTool({ name, arguments: { project: PROJECT, ...args } });
+    const ack = (prefix, message) => call(prefix + "ack_message", { agentId: message.toAgentId, messageId: message.id });
+    const state = () => readFile(path.join(f.root, PROJECT, "workflow-state.json"));
+    const before = await state();
+    const read = await call("cli_link_read_messages", { toAgentId: AGENT });
+    assert.notEqual(read.isError, true, read.content[0].text);
+    assert.deepEqual(read.structuredContent.result.map(row => row.id).sort(), [current.id, general.id].sort());
+    for (const prefix of ["cli_link_", "bridge_"]) {
+      for (const patch of [{ runnerPid: null }, { cliPid: null }, { status: "starting" }, { runId: randomUUID() }]) {
+        await f.write({ ...running, ...patch });
+        assert.equal((await ack(prefix, general)).isError, true);
+      }
+      await f.write(running);
+      assert.match((await ack(prefix, different)).content[0].text, /does not match this native terminal launch/);
+      await f.write({ ...running, nativeSessionId: randomUUID() });
+      assert.match((await ack(prefix, current)).content[0].text, /addressed native session/);
+      const waiting = await call(prefix + "wait_for_message", { toAgentId: AGENT, timeoutMs: 0 });
+      assert.deepEqual(waiting.structuredContent.result.messages.map(row => row.id), [general.id]);
+    }
+    assert.deepEqual(await state(), before);
+    await f.write(agentType === "claude" ? { ...running, nativeSessionId: null, candidateSessionId: sessionId } : running);
+    assert.equal((await ack("bridge_", current)).structuredContent.result.status, "acked");
+    const after = await state();
+    assert.equal((await ack("cli_link_", current)).structuredContent.result.status, "acked");
+    assert.deepEqual(await state(), after);
+    await f.write({ ...running, nativeSessionId: null });
+    assert.equal((await ack("cli_link_", general)).structuredContent.result.status, "acked");
+    assert.equal((await readMessages(f.root, { project: PROJECT, toAgentId: other }))[0].id, different.id);
+  });
+}
 
 test("a page of stale reply notices cannot hide later direct mail from the channel inbox", async t => {
   const f = await fixture(t), sent = [];

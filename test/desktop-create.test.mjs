@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { openDesktopTask, connectCreatedDesktopTask } from '../src/desktop-create.mjs';
+import { transformDesktopCreationReceipt } from '../src/project-receipt-transform.mjs';
 import { configureDesktopWake, connectDesktopCreationSource, deliverDesktopResults, listDesktopWake } from '../src/desktop-wake.mjs';
 import { claimTask, createTask, getTask, registerAgent, readMessages, updateTask } from '../src/workflow.mjs';
 import { launchCodexDesktop, launchAntigravityApp } from '../src/desktop-launch.mjs';
@@ -90,6 +91,88 @@ test('concurrent identical creation requests share one receipt; changed options 
   const results = await Promise.all([openDesktopTask(f.root, f.input, { connectApp: f.connectApp }), openDesktopTask(f.root, f.input, { connectApp: f.connectApp })]);
   assert.equal(f.created.length, 1); assert.equal(results.filter(item => item.duplicate).length, 1);
   await assert.rejects(openDesktopTask(f.root, { ...f.input, model: 'another' }, { connectApp: f.connectApp }), { code: 'desktop_create_conflict' });
+});
+
+test('a moved Desktop receipt compares the original request across two project renames', async t => {
+  const f = await fixture(t);
+  const request = { ...f.input, model: 'fixture-model', thinking: 'xhigh' };
+  await openDesktopTask(f.root, { ...request, fingerprintProject: 'caller-chosen' }, { connectApp: f.connectApp });
+  const complete = await f.complete();
+  assert.equal(complete.state, 'dispatched');
+  let receipt = JSON.parse(await readFile(f.receiptPath, 'utf8'));
+  assert.equal(receipt.fingerprintProject, undefined);
+  assert.equal(receipt.appProjectId, 'native-project');
+  const originalFingerprint = receipt.fingerprint;
+  const deps = { connectSource: async () => assert.fail('A migrated receipt must never open Desktop') };
+  for (const project of ['renamed', 'renamed-again']) {
+    const source = receipt, before = structuredClone(source);
+    receipt = transformDesktopCreationReceipt(source, { fromProject: source.project, toProject: project, taskId: request.taskId });
+    assert.deepEqual(source, before);
+    assert.deepEqual(receipt, { ...before, project, fingerprintProject: f.project });
+    const folder = path.join(f.root, '.runtime', 'desktop-creations', project);
+    await mkdir(folder);
+    const file = path.join(folder, request.taskId + '.json');
+    const saved = JSON.stringify(receipt);
+    await writeFile(file, saved);
+    const retry = { ...request, project };
+    assert.deepEqual(await openDesktopTask(f.root, retry, deps), { ...complete, project, duplicate: true });
+    for (const changed of [{ expectedRevision: request.expectedRevision + 1 }, { expectedSourceRevision: request.expectedSourceRevision + 1 },
+      { appProjectId: receipt.appProjectId }, { model: 'different' }, { thinking: 'medium' }]) {
+      await assert.rejects(openDesktopTask(f.root, { ...retry, ...changed, fingerprintProject: f.project }, deps),
+        { code: 'desktop_create_conflict' });
+    }
+    assert.equal(await readFile(file, 'utf8'), saved);
+    assert.equal(receipt.fingerprint, originalFingerprint);
+  }
+  assert.equal(f.created.length, 1);
+  assert.equal(f.sent.length, 0);
+});
+
+test('unfinished Desktop receipts are refused for conversion and an already marked receipt remains read-only', async t => {
+  const f = await fixture(t);
+  let attempts = 0;
+  const connectApp = async context => ({ ...await f.connectApp(context),
+    createThread: async () => { attempts++; throw new Error('Synthetic lost response'); } });
+  await assert.rejects(openDesktopTask(f.root, f.input, { connectApp }), { code: 'desktop_create_unconfirmed' });
+  const original = JSON.parse(await readFile(f.receiptPath, 'utf8'));
+  const project = 'renamed';
+  const folder = path.join(f.root, '.runtime', 'desktop-creations', project);
+  await mkdir(folder);
+  const file = path.join(folder, f.input.taskId + '.json');
+  const retry = { ...f.input, project };
+  const deps = { connectSource: async () => assert.fail('A migrated receipt must never open Desktop') };
+  for (const state of ['preparing', 'creating', 'awaiting_connection', 'connected', original.state]) {
+    assert.throws(() => transformDesktopCreationReceipt({ ...original, state },
+      { fromProject: original.project, toProject: project, taskId: original.taskId }),
+      { code: 'unsupported_desktop_creation_state' });
+  }
+  // Exercise the reader's guard with already marked data, which this converter would refuse.
+  for (const state of [original.state, 'preparing']) {
+    const saved = JSON.stringify({ ...original, project, state, fingerprintProject: original.project });
+    await writeFile(file, saved);
+    assert.equal((await openDesktopTask(f.root, retry, deps)).state, state);
+    assert.equal(await readFile(file, 'utf8'), saved);
+  }
+  await writeFile(file, JSON.stringify({ ...original, project, fingerprintProject: null }));
+  await assert.rejects(openDesktopTask(f.root, retry, deps), { code: 'desktop_create_conflict' });
+  assert.equal(attempts, 1);
+});
+
+test('Desktop conversion requires stored request, thread and dispatch identities', async t => {
+  const f = await fixture(t);
+  await openDesktopTask(f.root, f.input, { connectApp: f.connectApp });
+  await f.complete();
+  const receipt = JSON.parse(await readFile(f.receiptPath, 'utf8'));
+  const move = { fromProject: f.project, toProject: 'renamed', taskId: f.input.taskId };
+  for (const invalid of [
+    { schemaVersion: 2 }, { project: 'other' }, { taskId: 'other' }, { agentId: '' },
+    { fingerprint: undefined }, { fingerprint: 'invalid' }, { fingerprintProject: null },
+    { threadId: 'unknown' }, { messageId: undefined },
+  ]) {
+    assert.throws(() => transformDesktopCreationReceipt({ ...receipt, ...invalid }, move), { code: 'invalid_desktop_creation_receipt' });
+  }
+  for (const toProject of [f.project, '../escape'])
+    assert.throws(() => transformDesktopCreationReceipt(receipt, { ...move, toProject }), { code: 'invalid_receipt_project_change' });
 });
 
 test('an explicit Sol model and xhigh effort reach the new Desktop chat together', async t => {

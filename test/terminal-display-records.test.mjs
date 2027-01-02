@@ -55,6 +55,68 @@ test("exact window summaries avoid unrelated registry/history reads and expose g
   await assert.rejects(listTerminals(f.root, null, f.deps, { terminalIds: [e.record.id], projection: "summary" }), /one project/);
 });
 
+test("exact native lookup never inherits a previous or candidate session's window", async t => {
+  const f = await fixture(t, { count: 2 }), e = f.entries[1];
+  const old = randomUUID(), candidate = randomUUID();
+  await f.replace(e, { ...e.record, previousNativeSessionIds: [old], candidateSessionId: candidate });
+  for (const projection of ["brief", "summary", "full"]) {
+    const options = { client: "claude", projection, limit: 1 };
+    const empty = await f.list({ ...options, sessionIds: [old, candidate] });
+    assert.deepEqual(empty, { project: f.project, terminals: [], limit: 1, total: 0, hasMore: false });
+    const found = await f.list({ ...options, sessionIds: [old, e.record.nativeSessionId.toUpperCase()] });
+    assert.deepEqual(found.terminals.map(row => row.id), [e.record.id]);
+  }
+});
+
+test("exact native lookup signals a changed binding during ranking or observation", async t => {
+  const f = await fixture(t), e = f.entries[0];
+  for (const projection of ["brief", "summary", "full"]) {
+    const options = { projection, sessionIds: [e.record.nativeSessionId], limit: 1 };
+    const replace = () => f.replace(e, { ...e.record, revision: 2, nativeSessionId: randomUUID() });
+    for (const change of [
+      { readPanelState: async () => { await replace(); return { terminals: { items: {} } }; } },
+      { observeDisplayTerminal: async () => { await replace(); return { state: "running" }; } },
+      { observeDisplayTerminal: async () => { await f.replace(e, { ...e.record, runId: randomUUID() }); return { state: "running" }; } },
+    ]) {
+      await f.replace(e, e.record);
+      await assert.rejects(f.list(options, change), { code: "terminal_binding_changed" });
+    }
+  }
+});
+
+test("summary claim requires one matching run, owner, client and attempt", async t => {
+  const f = await fixture(t), e = f.entries[0], r = e.record;
+  await registerAgent(f.root, { project: f.project, agentId: r.agentId, runtime: "external", agentType: r.agentType });
+  const file = path.join(f.root, f.project, "workflow-state.json");
+  const state = JSON.parse(await fs.readFile(file, "utf8"));
+  const task = { project: f.project, id: "claim", status: "in_progress", revision: 2, attempts: 1,
+    assignedAgentId: r.agentId, targetAgentId: r.agentId,
+    execution: { runtime: "external", agentType: r.agentType, agentId: r.agentId, startedAt: r.createdAt, attempt: 1 },
+    run: { terminalId: r.id, runId: r.runId, startedAt: r.createdAt, runnerPid: r.runnerPid, workerPid: r.cliPid } };
+  const work = async tasks => {
+    const snapshot = JSON.stringify({ ...state, tasks });
+    await fs.writeFile(file, snapshot);
+    const row = (await f.list({ projection: "summary", sessionIds: [r.nativeSessionId] })).terminals[0];
+    assert.equal(await fs.readFile(file, "utf8"), snapshot);
+    return row.work;
+  };
+  assert.equal((await work([task])).current.taskId, task.id);
+  for (const rows of [
+    [task, { ...task, id: "another" }], [{ ...task, project: "other" }], [{ ...task, assignedAgentId: "other" }],
+    [{ ...task, attempts: 2 }], [{ ...task, execution: null }], [{ ...task, assignedAgentId: "other", targetAgentId: "other" }],
+    ...[{ agentId: "other" }, { agentType: "claude" }, { runtime: "desktop" }, { startedAt: "2020-01-01T00:00:00Z" }]
+      .map(fields => [{ ...task, execution: { ...task.execution, ...fields } }]),
+  ]) {
+    const observed = await work(rows);
+    assert.equal(observed.current, null);
+    assert.equal(observed.state, "unknown");
+    assert.equal(observed.code, "claim_inconsistent");
+  }
+  const otherRun = await work([{ ...task, run: { ...task.run, runId: randomUUID() } }]);
+  assert.equal(otherRun.current, null);
+  assert.equal(otherRun.state, "observed");
+});
+
 test("record-search identities do not inspect live processes, activities or native preferences", async t => {
   const f = await fixture(t, { count: 3 });
   const deny = () => { throw new Error("Identity-only search touched native runtime"); };
@@ -145,12 +207,28 @@ test("unchanged global activity reuses compact records but observes every proces
   f.control.live = false;
   for (const e of f.entries) await fs.writeFile(e.activityFile, JSON.stringify({ ...e.activity, phase: "idle", event: "Stop" }));
   const stopped = await f.list();
-  assert.ok(stopped.terminals.every(row => row.observation.state === "exited" && row.activity.phase === "idle"));
+  assert.ok(stopped.terminals.every(row => row.status === "exited" && row.observation.state === "exited" && row.activity.phase === "idle"));
   assert.equal(f.counts.records, 3);
   for (const [i, e] of f.entries.entries()) assert.deepEqual(await f.original.readFile(e.file), protectedBytes[i]);
   t.diagnostic(JSON.stringify({ registryFiles: 3, displayRequests: 5, coldRecordReads: cold.records, coldRecordBytes: cold.bytes,
     laterRecordReads: f.counts.records - cold.records, processChecks: f.counts.alive,
     scope: "Synthetic display reads; activity/PID checks remain fresh, no production timing or memory claim" }));
+});
+
+test("brief cards retain startup errors and never advertise stale or reused processes as running", async t => {
+  const f = await fixture(t), e = f.entries[0];
+  const first = async () => (await f.list({ projection: "brief" })).terminals[0];
+  const stale = new Date(Date.parse(e.record.createdAt) - 120000).toISOString();
+  await f.replace(e, { ...e.record, lastHeartbeatAt: stale });
+  assert.equal((await first()).status, "unknown");
+  f.control.processStarts = [e.record.runnerPid, e.record.cliPid].map(pid =>
+    ({ pid, startedAt: new Date(Date.parse(e.record.createdAt) + 60000).toISOString() }));
+  assert.equal((await first()).status, "exited");
+  f.control.live = false;
+  await f.replace(e, { ...e.record, status: "error", lastError: "executable_missing" });
+  assert.equal((await first()).status, "error");
+  await f.replace(e, { ...e.record, status: "starting" });
+  assert.equal((await first()).status, "exited");
 });
 
 test("same-size replacement and in-place changes refresh activity identity; bad metadata cannot authorize reuse", async t => {

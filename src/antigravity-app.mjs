@@ -1,7 +1,7 @@
 // Delivery to locally verified App chats. Native credentials stay in the
 // App-managed process; the bridge stores only routing and receipt metadata.
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { lstat, mkdir, open, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -184,6 +184,24 @@ async function localTranscript(conversationId, deps, recording = "transcript.jso
   return { resolved, candidate, linkInfo };
 }
 
+// Only recognize a command at the start of the actual input, not mentions in
+// history, tool output or surrounding native context. Never cache the text.
+function compactPrompt(text) {
+  if (typeof text !== "string") return false;
+  const prompt = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(text)?.[1] ?? text;
+  return /^\s*\/compact(?:\s|$)/i.test(prompt);
+}
+
+function invocationInput(event) {
+  const slash = value => /^\/?compact$/i.test(value?.info?.name ?? value?.name ?? value ?? "");
+  const prompts = [event?.prompt, event?.userInput, event?.input, event?.command, event?.userPrompt,
+    event?.userInput?.text, event?.userInput?.content, event?.input?.prompt];
+  const items = event?.items ?? event?.userInput?.items ?? event?.input?.items;
+  if (slash(event?.slashCommand) || slash(event?.userInput?.slashCommand) || prompts.some(compactPrompt)
+    || Array.isArray(items) && items.some(entry => slash((entry?.item ?? entry)?.slashCommand))) return "compact";
+  return prompts.some(value => typeof value === "string" && value.trim()) ? "other" : null;
+}
+
 export async function readAntigravityTranscriptUsage(conversationId, deps = {}) {
   const transcript = await localTranscript(conversationId, deps);
   if (!transcript) return null;
@@ -199,6 +217,7 @@ export async function readAntigravityTranscriptUsage(conversationId, deps = {}) 
   try {
     handle = await open(resolved, "r");
     let lastCheckpointStep = null, lastCheckpointAt = null;
+    let inputStep = null, inputKind = null, responseStep = null;
     let latestStep = null, latestTokens = null, latestModel = null, latestAt = null;
     for (const chunkLimit of [512 * 1024, 2 * 1024 * 1024]) {
       const start = Math.max(0, info.size - chunkLimit);
@@ -211,11 +230,15 @@ export async function readAntigravityTranscriptUsage(conversationId, deps = {}) 
       if (start > 0) lines.shift();
       for (let i = lines.length - 1; i >= 0; i--) {
         const line = lines[i].trim();
-        if (!line || !(line.includes('"PLANNER_RESPONSE"') || line.includes('"CHECKPOINT"'))) continue;
+        if (!line || !(line.includes('"PLANNER_RESPONSE"') || line.includes('"CHECKPOINT"') || line.includes('"USER_INPUT"'))) continue;
         let entry;
         try { entry = JSON.parse(line); } catch { continue; }
         const step = Number.isSafeInteger(entry?.step_index) ? entry.step_index : null;
-        if (entry?.type === "CHECKPOINT" && step !== null) {
+        if (entry?.type === "PLANNER_RESPONSE" && step !== null && (responseStep === null || step > responseStep)) responseStep = step;
+        if (entry?.type === "USER_INPUT" && step !== null && (inputStep === null || step > inputStep)) {
+          inputStep = step;
+          inputKind = compactPrompt(entry.content) ? "compact" : "other";
+        } else if (entry?.type === "CHECKPOINT" && step !== null) {
           if (lastCheckpointStep === null || step > lastCheckpointStep) {
             lastCheckpointStep = step;
             lastCheckpointAt = validStamp(entry.created_at);
@@ -234,9 +257,20 @@ export async function readAntigravityTranscriptUsage(conversationId, deps = {}) 
       if (latestStep !== null || lastCheckpointStep !== null || start === 0) break;
     }
     if (lastCheckpointStep !== null && (latestStep === null || lastCheckpointStep >= latestStep)) {
-      value = { tokens: null, stepIndex: lastCheckpointStep, compacted: true, lastCheckpointStep, lastCheckpointAt, model: latestModel, observedAt: lastCheckpointAt };
+      value = { tokens: null, stepIndex: lastCheckpointStep, compacted: true, lastCheckpointStep, lastCheckpointAt,
+        lastResponseStep: responseStep, checkpointCommand: inputKind === "compact" && inputStep === lastCheckpointStep - 1,
+        model: latestModel, observedAt: lastCheckpointAt };
     } else if (latestStep !== null) {
       value = { tokens: latestTokens, stepIndex: latestStep, compacted: false, lastCheckpointStep, lastCheckpointAt, model: latestModel, observedAt: latestAt };
+    }
+    // Token-less responses and new user turns still retire a previous
+    // checkpoint. Do not treat their step number as a new token sample.
+    if (responseStep !== null && responseStep > (value?.stepIndex ?? -1)) {
+      value = { tokens: null, stepIndex: responseStep, compacted: false, lastCheckpointStep, lastCheckpointAt };
+    }
+    if (inputStep !== null && inputStep > (value?.stepIndex ?? -1)) {
+      value ??= { tokens: null, stepIndex: null, compacted: false, lastCheckpointStep, lastCheckpointAt };
+      value.pendingInput = inputKind;
     }
   } catch {
     return null;
@@ -302,7 +336,13 @@ const view = (value, usage = null) => value && ({ project: value.project, agentI
   lifecycle: value.lifecycle ?? null,
   deliveryState: value.delivery?.state ?? "none", lastSentAt: value.lastSentAt ?? null, updatedAt: value.updatedAt ?? null });
 
-const terminationReason = reason => String(reason ?? "").replace(/^EXECUTOR_TERMINATION_REASON_/, "");
+const terminationReason = reason => String(reason ?? "").trim().toUpperCase().replace(/^EXECUTOR_TERMINATION_REASON_/, "");
+function safeEnum(value) {
+  const reason = terminationReason(value);
+  return !reason ? null : /^[A-Z0-9_]{1,64}$/.test(reason) ? reason : "NON_ENUM";
+}
+const hardEnds = ["ERROR", "MAX_TOKEN_BUDGET_EXCEEDED"];
+const failedEnds = [...hardEnds, "USER_CANCELED", "MAX_INVOCATIONS"];
 const normalEnd = reason => ["MODEL_STOP", "NO_TOOL_CALL"].includes(terminationReason(reason));
 const nativeFailure = (message, rules) => {
   const status = /\bError ([45]\d{2}), Message:/i.exec(message ?? "")?.[1];
@@ -317,6 +357,7 @@ export function antigravityAppClient(env = process.env, { fetch: request = globa
     throw failure("antigravity_app_environment_required");
   const token = env.ANTIGRAVITY_CSRF_TOKEN;
   const executionOffsets = new Map();
+  const maxExecutionPages = 20;
   async function call(service, method, input) {
     let response;
     try { response = await request(new URL(service + "/" + method, endpoint), {
@@ -412,22 +453,37 @@ export function antigravityAppClient(env = process.env, { fetch: request = globa
         return Array.isArray(value.executorMetadata) ? value.executorMetadata : [];
       };
       let offset = executionOffsets.get(id) ?? 0;
-      let entries = await readFrom(offset);
-      // The offset includes the last known execution. An empty page can mean
-      // /compact reset the trajectory, not that the latest turn has no reason.
-      if (offset > 0 && !entries.length) {
-        executionOffsets.delete(id);
-        offset = 0;
-        entries = await readFrom(offset);
+      let latest, previousAnonymousPage, page = 0;
+      for (; page < maxExecutionPages; page++) {
+        const entries = await readFrom(offset);
+        if (!entries.length) {
+          // Only an empty initial read at the cached tail implies a reset.
+          // An empty continuation is the normal end of a paginated read.
+          if (page === 0 && offset > 0) { offset = 0; continue; }
+          break;
+        }
+        const tail = entries.at(-1);
+        // Some servers ignore offsets and omit IDs. Compare the full page in
+        // that case: different executions can share the same termination reason.
+        const repeated = tail?.executionId ? tail.executionId === latest?.executionId
+          : isDeepStrictEqual(entries, previousAnonymousPage);
+        latest = tail;
+        if (repeated) break; // Offset ignored; do not advance the cache.
+        previousAnonymousPage = tail?.executionId ? undefined : entries;
+        offset += entries.length;
       }
-      const latest = entries.at(-1);
-      if (latest) executionOffsets.set(id, offset + entries.length - 1);
+      // Re-read the last entry next time: an in-progress execution can change.
+      if (latest) executionOffsets.set(id, offset - 1);
       else executionOffsets.delete(id);
       if (executionOffsets.size > 256) executionOffsets.delete(executionOffsets.keys().next().value);
+      // Resume at the cached tail next poll, never wake from a partial history.
+      if (page === maxExecutionPages) throw failure("antigravity_execution_incomplete");
       const reason = terminationReason(latest?.terminationReason);
+      const error = latest?.executionError;
+      const message = typeof error === "string" ? error.trim() : typeof error?.message === "string" ? error.message.trim() : "";
       // Never return the native request, metrics, prompts, or raw error text.
       return { executionId: typeof latest?.executionId === "string" ? latest.executionId : null,
-        reason, failure: reason === "ERROR" ? nativeFailure(latest.executionError, rules) : null };
+        reason, failure: reason === "ERROR" || message ? nativeFailure(message, rules) : null };
     },
     async send(id, text) {
       if (!UUID.test(id ?? "") || typeof text !== "string" || !text || text.length > 8000) throw failure("invalid_antigravity_delivery");
@@ -1172,7 +1228,7 @@ export async function workDeletionAppBlockers(root, project, taskIds) {
 const STALE_DELIVERY_SENDING_MS = 2 * 60 * 1000;
 const deliveryBlocked = binding => ["sending", "uncertain"].includes(binding.delivery?.state);
 const recoveryBlocksWake = binding => ["waiting", "stopped", "uncertain", "sent"].includes(binding.recovery?.state);
-const normalStop = event => event?.fullyIdle === true && normalEnd(String(event.terminationReason).toUpperCase());
+const normalStop = event => event?.fullyIdle === true && !event.error && normalEnd(event.terminationReason);
 
 function laterAppStamp(value, baseline) {
   // Native UTC stamps can have nanosecond precision; Date.parse drops it.
@@ -1248,27 +1304,43 @@ export async function deliverAntigravityAppHook(root, input, name, event, deps =
     || name !== "PreInvocation" && !(name === "Stop" && normalStop(event)))
     return { state: "ignored" };
   if (typeof deps.emit !== "function") throw failure("antigravity_hook_output_required");
-  return deliverAppInbox(root, input, deps, name);
+  return deliverAppInbox(root, input, deps, name, event);
 }
 
-async function deliverAppInbox(root, input, deps, hook = null) {
+async function deliverAppInbox(root, input, deps, hook = null, event = null) {
   const id = identity(root, input);
   const now = (deps.now ?? Date.now)();
   if (hook && !await read(id.file)) return { state: "ignored" };
   const release = await acquireDirectoryLock(id.file + ".lock");
-  let releaseTarget;
+  let releaseTarget, wake;
   try {
     const binding = await read(id.file);
     if (hook && (!binding?.enabled || !binding.autoReceive)) return { state: "ignored" };
     if (!binding?.enabled) throw failure("antigravity_connection_disabled");
     if (deps.automatic && !binding.autoWake) return { ...view(binding), state: "disabled" };
     if (!hook && binding.revision !== input.expectedRevision) throw failure("antigravity_connection_revision_conflict");
-    await reconcileAppDelivery(root, id, binding, now, { hook });
-    if (deliveryBlocked(binding)) return { ...view(binding), state: "uncertain" };
+    if (!hook && deps.automatic) wake = {};
+    const blocked = async (gate, state = "waiting_for_app", error) => {
+      if (wake) {
+        recordWakeDiagnostic(binding, gate, now, { ...wake, error });
+        await save(id.file, binding);
+      }
+      return { ...view(binding), state };
+    };
     const target = path.join(root, ".runtime", "antigravity-app", ".targets", id.conversationId.toLowerCase() + ".lock");
     await mkdir(path.dirname(target), { recursive: true });
     try { releaseTarget = await acquireDirectoryLock(target, { waitMs: 0 }); }
-    catch (error) { if (error.code === "LOCK_BUSY") return { ...view(binding), state: "waiting_for_app" }; throw error; }
+    catch (error) { if (error.code === "LOCK_BUSY") return await blocked("delivery_blocked", "waiting_for_app", error); throw error; }
+    // Recheck under both locks: a recent-chat tick may have issued the command
+    // after the observer returned. No inbox event has been reserved yet.
+    if (hook === "PreInvocation" || deps.automatic) {
+      adoptSharedAttempt(binding, await readSharedCompaction(root, id.conversationId));
+      const turn = await compactTurn(binding, id, event, deps);
+      if (turn === "compact" || (hook && turn === "ambiguous")) return hook ? { state: "ignored" } : await blocked("compact_turn");
+      if (turn === "new") invalidateCheckpoint(binding.compaction);
+    }
+    await reconcileAppDelivery(root, id, binding, now, { hook });
+    if (deliveryBlocked(binding)) return await blocked("delivery_blocked", "uncertain");
     // Identity and candidate event IDs come from one metadata copy. Actual
     // notification reservation below still rechecks the full locked workflow.
     const cutoff = () => deps.automatic || hook ? automaticDeliveryAfter((deps.now ?? Date.now)()) : undefined;
@@ -1293,11 +1365,20 @@ async function deliverAppInbox(root, input, deps, hook = null) {
       const first = await client.readConversation(id.conversationId);
       const available = native => native.id === id.conversationId && !native.archived && native.runState === "RUN_STATE_IDLE"
         && typeof native.updateTime === "string" && Number.isFinite(Date.parse(native.updateTime));
-      if (!available(first)) return { ...view(binding), state: "waiting_for_app" };
-      const execution = deps.automatic ? await client.readExecution(id.conversationId) : null;
-      if (deps.automatic && !canWakeApp(binding, execution)) return { ...view(binding), state: "waiting_for_app" };
+      if (wake) wake.runState = first.runState;
+      if (!available(first)) return await blocked("not_idle");
+      if (wake) wake.execution = await client.readExecution(id.conversationId);
+      if (wake && !canWakeApp(binding, wake.execution)) {
+        recordWakeBlock(binding, wake, now);
+        if (wake.execution?.failure || hardEnds.includes(terminationReason(wake.execution?.reason)) || !confirmedAppCheckpoint(binding.compaction))
+          invalidateCheckpoint(binding.compaction);
+        await save(id.file, binding);
+        return { ...view(binding), state: "waiting_for_app" };
+      }
       const current = await client.readConversation(id.conversationId);
-      if (!available(current) || current.updateTime !== first.updateTime) return { ...view(binding), state: "waiting_for_app" };
+      if (wake) wake.runState = current.runState;
+      if (!available(current)) return await blocked("not_idle");
+      if (current.updateTime !== first.updateTime) return await blocked("update_time_changed");
       observedUpdateTime = current.updateTime;
     }
     // A Hook is already inside this native turn and has only the current chat
@@ -1311,7 +1392,10 @@ async function deliverAppInbox(root, input, deps, hook = null) {
     const notification = await withProjectLock(root, id.project, async snapshot => {
       const owner = selectAgents(snapshot.agents).find(row => row.agentId === id.agentId);
       if (owner?.agentType !== "antigravity" || owner.runtime !== "external"
-        || owner.effectiveStatus === "unavailable" || owner.quality === "degraded") return null;
+        || owner.effectiveStatus === "unavailable" || owner.quality === "degraded") {
+        if (wake) await blocked("agent_unavailable");
+        return null;
+      }
       const still = new Set((await currentEvents(snapshot)).map(event => event.key));
       events = events.filter(event => still.has(event.key));
       if (!events.length) return null;
@@ -1328,12 +1412,19 @@ async function deliverAppInbox(root, input, deps, hook = null) {
       if (hook) await deps.emit(hook === "Stop" ? { decision: "continue", reason: notification.content }
         : { injectSteps: [{ systemMessage: { systemMessage: notification.content } }] });
       else await client.send(id.conversationId, notification.content);
+      delete binding.wakeBlocked;
       binding.delivery.state = "sent"; binding.lastSentAt = new Date((deps.now ?? Date.now)()).toISOString();
     }
-    catch { binding.delivery.state = "uncertain"; }
+    catch (error) {
+      binding.delivery.state = "uncertain";
+      if (wake) recordWakeDiagnostic(binding, "send_error", now, { ...wake, error });
+    }
     for (const key of binding.delivery.events) binding.deliveries[key].state = binding.delivery.state;
     await save(id.file, binding);
     return { ...view(binding), state: binding.delivery.state, eventCount: notification.events.length };
+  } catch (error) {
+    if (wake) await saveWakeException(id.file, now, wake, error).catch(() => {});
+    throw error;
   } finally { await releaseTarget?.(); await release(); }
 }
 
@@ -1347,27 +1438,74 @@ export async function observeAntigravityAppHook(root, input, name, event, deps =
   try {
     const binding = await read(id.file);
     if (!binding?.enabled) return;
+    adoptSharedAttempt(binding, await readSharedCompaction(root, id.conversationId));
+    if (name === "PreInvocation") {
+      const turn = await compactTurn(binding, id, event, deps);
+      if (turn === "compact" || turn === "ambiguous") {
+        // A distinct prompt is enough to protect a subsequent manual stop.
+        // Without a newer checkpoint it is still too early to inject mail.
+        if (turn === "compact" && compactInFlight(binding.compaction) && invocationInput(event) === "other")
+          invalidateCheckpoint(binding.compaction);
+        // A bare invocation at the same checkpoint could also be a new turn
+        // whose input hasn't flushed. Only a subsequent non-command Stop can
+        // disambiguate that case; the invocation alone must not revoke wake.
+        if (turn === "ambiguous" && binding.lifecycle?.runState === "RUN_STATE_IDLE") {
+          binding.nativeActivity = { state: "running", at, afterCheckpointStep: binding.compaction.wakeCheckpointStep };
+        }
+        await save(id.file, binding);
+        return { state: "ignored" };
+      }
+      if (turn === "new") invalidateCheckpoint(binding.compaction);
+    }
     if (deliveryBlocked(binding) && (name !== "Stop" || normalStop(event)))
       await reconcileAppDelivery(root, id, binding, now, { hook: name, observing: true });
-    // Once a new turn starts, its unknown termination must not inherit an
-    // earlier checkpoint's wake permission, even if the transcript lags.
-    if (name !== "Stop" && binding.compaction?.state === "idle") binding.compaction.wakeCheckpointStep = null;
     if (name === "PreToolUse") {
+      invalidateCheckpoint(binding.compaction);
       binding.nativeActivity = { state: "running", at };
       binding.recovery = { state: "watching", lastSentAt: binding.recovery?.lastSentAt ?? binding.lastSentAt ?? null };
     } else if (name === "PreInvocation") {
       binding.nativeActivity = { state: "running", at };
       if (binding.recovery?.state !== "sent") binding.recovery = { state: "watching" };
     } else if (event.fullyIdle === true) {
-      const rawReason = terminationReason(String(event.terminationReason ?? "").toUpperCase());
-      const reason = ["MODEL_STOP", "NO_TOOL_CALL", "ERROR", "USER_CANCELED", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"].includes(rawReason) ? rawReason : "UNKNOWN";
+      const rawReason = terminationReason(event.terminationReason);
+      const executionNum = Number.isSafeInteger(event.executionNum) ? event.executionNum : null;
+      const { compaction, nativeActivity } = binding;
+      const inFlight = compactInFlight(compaction), confirmed = confirmedAppCheckpoint(compaction);
+      const usage = inFlight || confirmed
+        ? await (deps.readTranscriptUsage ?? readAntigravityTranscriptUsage)(id.conversationId, deps).catch(() => null) : null;
+      // Native command endings vary. Tie Stop to the attempt or its exact
+      // checkpoint, not to a guessed list of successful slash-command reasons.
+      const isCompactStop = !event.error && !hardEnds.includes(rawReason) && (
+        (inFlight && usage?.pendingInput !== "other") ||
+        (confirmed && !usage?.pendingInput && (!usage || usage.stepIndex === compaction.wakeCheckpointStep)
+          && (!Number.isSafeInteger(nativeActivity?.afterCheckpointStep)
+            || (usage?.checkpointCommand && usage.lastCheckpointStep === compaction.wakeCheckpointStep))));
+      // A real invocation or tool may retire the exception before the first
+      // poll sees the checkpoint. Its Stop belongs to the new turn.
+      if (isCompactStop && compaction.wakeCheckpointStep === null && recoveryBlocksWake(binding)) return;
+      if (isCompactStop && compaction.wakeCheckpointStep !== null) {
+        binding.nativeActivity = { state: "idle", reason: normalEnd(rawReason) ? rawReason : "COMPACTED",
+          rawReason: safeEnum(event.terminationReason), executionNum, at };
+        binding.recovery = { state: "watching", code: "COMPACTED" };
+        await save(id.file, binding);
+        return;
+      }
+      const reason = event.error && !hardEnds.includes(rawReason) ? "ERROR"
+        : normalEnd(rawReason) || failedEnds.includes(rawReason) ? rawReason : "UNKNOWN";
       // A second, ambiguous Stop from /compact cannot replace a real failure
       // or a manual stop with a recoverable UNKNOWN.
-      if (reason === "UNKNOWN" && binding.compaction?.attemptedAt && recoveryBlocksWake(binding)
-        && binding.recovery.code !== "UNKNOWN") return;
+      if (reason === "UNKNOWN" && compaction?.attemptedAt && recoveryBlocksWake(binding)
+        && binding.recovery.code !== "UNKNOWN") {
+        // Retain the original recovery decision, but a new turn still retires
+        // the checkpoint even when its Stop is otherwise redundant.
+        if (inFlight || confirmed) {
+          invalidateCheckpoint(compaction);
+          await save(id.file, binding);
+        }
+        return;
+      }
       const resolved = reason === "ERROR" ? effectiveRecoverySettings(binding.recoverySettings ?? { settingsSource: "default" }, await readRecoveryPolicy(root)) : null;
       const classified = reason === "ERROR" ? nativeFailure(event.error, normalizeRecoveryRules(resolved.effective.errorRules)) : null;
-      const executionNum = Number.isSafeInteger(event.executionNum) ? event.executionNum : null;
       const policyIncidentId = classified?.policyCode ? executionNum === null && binding.nativeActivity?.state === "stopped"
         && binding.nativeActivity?.policyCode === classified.policyCode && binding.nativeActivity?.policyIncidentId
         || `${input.conversationId}:${executionNum ?? at}:${classified.policyCode}` : null;
@@ -1376,9 +1514,9 @@ export async function observeAntigravityAppHook(root, input, name, event, deps =
         at, code: classified.policyCode, reason: classified.policyReason,
         channel: { id: "account-login", name: "账号登录" }, channelSource: "observed" }, deps);
       if (executionNum !== null && binding.nativeActivity?.executionNum === executionNum && binding.nativeActivity?.reason === reason) return;
-      binding.nativeActivity = { state: normalEnd(reason) ? "idle" : "stopped", reason, executionNum, at,
+      invalidateCheckpoint(compaction);
+      binding.nativeActivity = { state: normalEnd(reason) ? "idle" : "stopped", reason, rawReason: safeEnum(event.terminationReason), executionNum, at,
         ...(policyIncidentId ? { policyIncidentId, policyCode: classified.policyCode } : {}) };
-      if (reason !== "UNKNOWN" && !normalEnd(reason) && binding.compaction?.state === "idle") binding.compaction.wakeCheckpointStep = null;
       if (classified?.recovery === "transient" && binding.recover && recoveryRuleAllowed(classified, resolved.effective.errorRules)) {
         const previous = binding.recovery;
         const firstFailureAt = ["sent", "waiting"].includes(previous?.state) ? previous.firstFailureAt ?? at : at;
@@ -1387,8 +1525,6 @@ export async function observeAntigravityAppHook(root, input, name, event, deps =
           nextAttemptAt: new Date(now + resolved.effective.intervalSeconds * 1000).toISOString() };
       } else binding.recovery = { state: normalEnd(reason) ? "watching" : "stopped",
         code: classified?.recovery === "transient" ? "recovery_rule_disabled" : classified?.recovery ?? reason };
-      // Stop may arrive just after the Sidecar reconciled the checkpoint.
-      restoreCompactWatch(binding);
     }
     await save(id.file, binding);
   } finally { await release(); }
@@ -1396,26 +1532,140 @@ export async function observeAntigravityAppHook(root, input, name, event, deps =
 
 const STALE_COMPACTION_SENDING_MS = 2 * 60 * 1000;
 
+const sharedCompactionFile = (root, id) => path.join(root, ".runtime", "antigravity-app", ".targets", id.toLowerCase() + ".compaction.json");
+const compactInFlight = value => ["sending", "sent"].includes(value?.state);
+
+async function readSharedCompaction(root, id) {
+  const shared = await read(sharedCompactionFile(root, id));
+  if (shared && (shared.schemaVersion !== 1 || shared.conversationId !== id)) throw failure("invalid_antigravity_compaction");
+  return shared;
+}
+
+// The shared attempt is also the durable, cross-project deduplication record.
+// A binding must consume a given step at most once, even after invalidation.
+function adoptSharedAttempt(binding, shared) {
+  if (!Number.isSafeInteger(shared?.automaticStep) || !validStamp(shared.at)) return;
+  const previous = binding.compaction;
+  const sameStep = previous?.attemptedStep === shared.automaticStep;
+  const samePending = sameStep && compactInFlight(previous) && previous.attemptedAt === shared.at;
+  if (samePending) {
+    if (shared.state !== "idle") return;
+  } else if (compactInFlight(previous) || previous?.attemptedStep > shared.automaticStep || sameStep && previous.state !== "skipped") return;
+  const attempt = { ...previous, state: shared.state, reason: "threshold", code: null,
+    attemptedAt: shared.at, attemptedStep: shared.automaticStep, wakeCheckpointStep: undefined };
+  if (compactInFlight(shared)) binding.compaction = attempt;
+  else if (shared.state === "idle" && (samePending || Number.isSafeInteger(shared.wakeCheckpointStep))) {
+    // The recent-chat owner may have settled this attempt before our first
+    // tick. Never substitute a later, unrelated checkpoint for its receipt.
+    binding.compaction = { ...attempt,
+      wakeCheckpointStep: samePending && previous.wakeCheckpointStep === null ? null : shared.wakeCheckpointStep,
+      compacted: Number.isSafeInteger(shared.wakeCheckpointStep), lastCheckpointStep: shared.wakeCheckpointStep,
+      lastCheckpointAt: shared.lastCheckpointAt };
+  }
+}
+
+function invalidateCheckpoint(compaction) {
+  // null is a tombstone, including when a real Stop or tool precedes the
+  // confirming tick. undefined means this attempt hasn't been decided yet.
+  if (compaction?.attemptedAt) compaction.wakeCheckpointStep = null;
+}
+
+async function compactTurn(binding, id, event, deps) {
+  const { compaction } = binding;
+  const input = invocationInput(event);
+  const inFlight = compactInFlight(compaction);
+  if (input === "compact" || (inFlight && !event)) return "compact";
+  const usage = await (deps.readTranscriptUsage ?? readAntigravityTranscriptUsage)(id.conversationId, deps).catch(() => null);
+  if (usage?.pendingInput === "compact") return "compact";
+  // The transcript can confirm completion before the sidecar polls. A
+  // distinct prompt then belongs to the next turn, even before it flushes.
+  if (inFlight) return (input === "other" || usage?.pendingInput === "other")
+    && checkpointAfterAttempt(compaction, usage) ? "new" : "compact";
+  if (!confirmedAppCheckpoint(compaction)) return null;
+  if (input === "other" || usage?.pendingInput === "other" || usage?.stepIndex > compaction.wakeCheckpointStep) return "new";
+  // A flushed /compact + CHECKPOINT pair identifies a late native callback,
+  // not a new invocation. It must not suppress the Sidecar's own idle send.
+  if (event && usage?.checkpointCommand && usage.lastCheckpointStep === compaction.wakeCheckpointStep) return "compact";
+  return "ambiguous";
+}
+
 // A transcript can also advance through ordinary planner steps or a native
 // checkpoint unrelated to our command. Neither grants an idle-wake exception.
+function checkpointAfterAttempt(attempt, usage) {
+  if (!Number.isSafeInteger(usage?.lastCheckpointStep) || !validStamp(usage.lastCheckpointAt) || !validStamp(attempt.attemptedAt)) return false;
+  return Number.isSafeInteger(attempt.attemptedStep)
+    ? usage.lastCheckpointStep > attempt.attemptedStep
+    : attempt.attemptedStep === null && Date.parse(usage.lastCheckpointAt) >= Date.parse(attempt.attemptedAt);
+}
+
 function confirmedAppCheckpoint(compaction) {
-  if (compaction?.state !== "idle" || !compaction.compacted || !validStamp(compaction.attemptedAt)
-    || !validStamp(compaction.lastCheckpointAt) || !Number.isSafeInteger(compaction.lastCheckpointStep)
-    || compaction.lastCheckpointStep !== compaction.wakeCheckpointStep) return false;
-  return Number.isSafeInteger(compaction.attemptedStep)
-    ? compaction.lastCheckpointStep > compaction.attemptedStep
-    : compaction.attemptedStep === null && Date.parse(compaction.lastCheckpointAt) >= Date.parse(compaction.attemptedAt);
+  return compaction?.state === "idle" && compaction.compacted === true
+    && compaction.lastCheckpointStep === compaction.wakeCheckpointStep && checkpointAfterAttempt(compaction, compaction);
 }
 
 function restoreCompactWatch(binding) {
-  if (binding.recovery?.state === "stopped" && binding.recovery.code === "UNKNOWN" && confirmedAppCheckpoint(binding.compaction))
+  const { recovery } = binding;
+  if (confirmedAppCheckpoint(binding.compaction) && recovery?.state === "stopped" && !recovery.failure
+    && !hardEnds.includes(terminationReason(recovery.code)) && !["recovery_limit_reached", "recovery_rule_disabled"].includes(recovery.code))
     binding.recovery = { state: "watching", code: "COMPACTED" };
 }
 
 function canWakeApp(binding, execution) {
   if (recoveryBlocksWake(binding) || execution?.failure) return false;
   return normalEnd(execution?.reason) || (confirmedAppCheckpoint(binding.compaction)
-    && ["", "UNSPECIFIED", "COMPACT", "CHECKPOINT"].includes(terminationReason(execution?.reason)));
+    && !hardEnds.includes(terminationReason(execution?.reason)));
+}
+
+const wakeRecoveryState = state => ["watching", "waiting", "stopped", "sent", "uncertain", "disabled"].includes(state) ? state : "none";
+
+// A durable snapshot of the last idle-wake veto, independent of delivery
+// receipts. Never copy native payloads, exception messages or arbitrary codes.
+function recordWakeDiagnostic(binding, gate, now, { execution, runState = binding.lifecycle?.runState, error } = {}) {
+  const { compaction, recovery } = binding;
+  const knownError = ["antigravity_app_unavailable", "antigravity_conversation_missing", "antigravity_conversation_mismatch",
+    "antigravity_execution_incomplete", "antigravity_agent_unavailable", "antigravity_delivery_unconfirmed", "LOCK_BUSY"].includes(error?.code);
+  binding.lastWakeDiagnostic = {
+    gate, runState: safeEnum(runState), executionReason: safeEnum(execution?.reason), hasExecutionError: Boolean(execution?.failure),
+    recoveryState: wakeRecoveryState(recovery?.state), recoveryCode: safeEnum(recovery?.code),
+    hookRawReason: safeEnum(binding.nativeActivity?.rawReason), compacted: compaction?.compacted === true,
+    wakeCheckpointStep: Number.isSafeInteger(compaction?.wakeCheckpointStep) ? compaction.wakeCheckpointStep : null,
+    lastCheckpointStep: Number.isSafeInteger(compaction?.lastCheckpointStep) ? compaction.lastCheckpointStep : null,
+    errorCode: knownError ? error.code : error ? "OTHER" : null, at: new Date(now).toISOString(),
+  };
+}
+
+async function saveWakeException(file, now, wake, error) {
+  // Under the binding lock, report against the last committed state only.
+  // An exception must not commit an unfinished reservation or mask the error.
+  const binding = await read(file);
+  if (!binding) return;
+  const gate = error?.code === "antigravity_agent_unavailable" ? "agent_unavailable"
+    : error?.code === "LOCK_BUSY" ? "delivery_blocked" : "read_error";
+  recordWakeDiagnostic(binding, gate, now, { ...wake, error });
+  await save(file, binding);
+}
+
+function recordWakeBlock(binding, wake, now) {
+  const { execution } = wake;
+  const reason = terminationReason(execution?.reason);
+  // Preserve the legacy wakeBlocked display categories, not used for eligibility.
+  const knownReason = normalEnd(reason) || failedEnds.includes(reason)
+    || ["", "UNSPECIFIED", "UNKNOWN", "COMPACT", "CHECKPOINT", "COMPACTION", "SLASH_COMMAND", "SYSTEM_COMMAND", "NO_PLANNER_CALL"].includes(reason);
+  binding.wakeBlocked = {
+    code: recoveryBlocksWake(binding) ? "recovery_blocked" : execution?.failure ? "execution_failed" : "execution_not_ready",
+    executionReason: knownReason ? reason || null : "OTHER",
+    recoveryState: wakeRecoveryState(binding.recovery?.state),
+    compacted: binding.compaction?.compacted === true, hasWakeCheckpoint: confirmedAppCheckpoint(binding.compaction),
+    at: new Date(now).toISOString(),
+  };
+  recordWakeDiagnostic(binding, binding.wakeBlocked.code, now, wake);
+}
+
+function checkpointForAttempt(attempt, usage) {
+  if (!usage.compacted || usage.pendingInput || !Number.isSafeInteger(usage.lastCheckpointStep)) return null;
+  if (Number.isSafeInteger(attempt.attemptedStep) && Number.isSafeInteger(usage.lastResponseStep)
+    && usage.lastResponseStep > attempt.attemptedStep) return null;
+  return usage.lastCheckpointStep;
 }
 
 function mergeUsageIntoCompaction(prevCompaction, usage, nowMs = Date.now()) {
@@ -1440,7 +1690,8 @@ function mergeUsageIntoCompaction(prevCompaction, usage, nowMs = Date.now()) {
         || Boolean(validStamp(usage.lastCheckpointAt) && validStamp(next.attemptedAt) && Date.parse(usage.lastCheckpointAt) >= Date.parse(next.attemptedAt));
     if (progressed) {
       // Pin the exception to the checkpoint that confirmed a real attempt.
-      next.wakeCheckpointStep = prev.state !== "skipped" && usage.compacted ? usage.lastCheckpointStep : null;
+      next.wakeCheckpointStep = prev.state !== "skipped" && prev.wakeCheckpointStep !== null
+        ? checkpointForAttempt(prev, usage) : null;
       next.state = "idle";
       next.code = null;
     } else if (next.state === "sending" && validStamp(next.attemptedAt) && nowMs - Date.parse(next.attemptedAt) >= STALE_COMPACTION_SENDING_MS) {
@@ -1449,13 +1700,30 @@ function mergeUsageIntoCompaction(prevCompaction, usage, nowMs = Date.now()) {
       progressed = true;
     }
   }
+  if (next.state === "idle" && (usage.pendingInput || !usage.compacted || usage.lastCheckpointStep !== next.wakeCheckpointStep)) {
+    invalidateCheckpoint(next);
+  }
   return { compaction: next, progressed };
+}
+
+// Preserve automaticStep for deduplication, but pin the *first* completion
+// for other bindings. Never overwrite a newer send or publish a local veto.
+async function settleSharedAttempt(root, id, previous, usage) {
+  if (previous?.reason !== "threshold" || !compactInFlight(previous)) return;
+  const target = path.join(root, ".runtime", "antigravity-app", ".targets", id.toLowerCase() + ".lock");
+  const release = await acquireDirectoryLock(target, { waitMs: 0 });
+  try {
+    const shared = await readSharedCompaction(root, id);
+    if (!compactInFlight(shared) || shared.automaticStep !== previous.attemptedStep || shared.at !== previous.attemptedAt) return;
+    await save(sharedCompactionFile(root, id), { ...shared, state: "idle",
+      wakeCheckpointStep: checkpointForAttempt(previous, usage), lastCheckpointAt: validStamp(usage.lastCheckpointAt) });
+  } finally { await release(); }
 }
 
 async function runAppCompactionStep({ root, conversationId, record, native, compactThreshold, compactEnabledAt, resolveLivePolicy, saveRecord, client, readUsage, usage, deps, at }) {
   const manualCompact = Boolean(record.compaction?.pendingRequestId && record.compaction.pendingRequestId !== record.compaction.handledRequestId);
   const activeAfterEnable = autoCompactActiveAfterEnable(usage, compactEnabledAt);
-  const autoCompactDue = compactThreshold !== null && usage && !usage.compacted
+  const autoCompactDue = compactThreshold !== null && usage && !usage.pendingInput && !usage.compacted
     && activeAfterEnable
     && Number.isSafeInteger(usage.tokens) && usage.tokens >= compactThreshold
     && record.compaction?.attemptedStep !== usage.stepIndex
@@ -1504,7 +1772,7 @@ async function runAppCompactionStep({ root, conversationId, record, native, comp
     const liveManualCompact = livePolicy.manualCompact === true;
     const liveThreshold = livePolicy.compactThreshold;
     const liveEnabledAt = livePolicy.compactEnabledAt;
-    const freshAutoCompactDue = !liveManualCompact && liveThreshold !== null && freshUsage && !freshUsage.compacted
+    const freshAutoCompactDue = !liveManualCompact && liveThreshold !== null && freshUsage && !freshUsage.pendingInput && !freshUsage.compacted
       && autoCompactActiveAfterEnable(freshUsage, liveEnabledAt)
       && Number.isSafeInteger(freshUsage.tokens) && freshUsage.tokens >= liveThreshold
       && Number.isSafeInteger(freshUsage.stepIndex) && record.compaction?.attemptedStep !== freshUsage.stepIndex;
@@ -1513,9 +1781,8 @@ async function runAppCompactionStep({ root, conversationId, record, native, comp
       return { acted: true, result: { state: "watching" } };
     }
     const attemptedStep = liveManualCompact ? freshUsage?.stepIndex ?? usage?.stepIndex ?? null : freshUsage.stepIndex;
-    const sharedFile = path.join(root, ".runtime", "antigravity-app", ".targets", conversationId.toLowerCase() + ".compaction.json");
-    const shared = liveManualCompact ? null : await read(sharedFile);
-    if (shared && (shared.schemaVersion !== 1 || shared.conversationId !== conversationId)) throw failure("invalid_antigravity_compaction");
+    const sharedFile = sharedCompactionFile(root, conversationId);
+    const shared = liveManualCompact ? null : await readSharedCompaction(root, conversationId);
     if (!liveManualCompact && Number.isSafeInteger(shared?.automaticStep) && attemptedStep <= shared.automaticStep) {
       return { acted: false };
     }
@@ -1531,6 +1798,7 @@ async function runAppCompactionStep({ root, conversationId, record, native, comp
       ...(record.compaction ?? {}),
       state: "sending",
       attemptedStep,
+      wakeCheckpointStep: undefined,
       attemptedTokens: freshUsage?.tokens ?? usage?.tokens ?? null,
       attemptedAt: at,
       threshold: liveManualCompact ? null : liveThreshold,
@@ -1577,6 +1845,7 @@ export async function tickAntigravityAppRecentChat(root, input, deps = {}) {
     if (current && reconcileState && usage) {
       const merged = mergeUsageIntoCompaction(current.compaction, usage, now);
       if (merged.progressed) {
+        if (merged.compaction.state === "idle") await settleSharedAttempt(root, conversationId, current.compaction, usage);
         current.compaction = merged.compaction;
         await save(file, current);
       }
@@ -1585,7 +1854,7 @@ export async function tickAntigravityAppRecentChat(root, input, deps = {}) {
       ? validStamp(current.autoCompactUpdatedAt)
       : validStamp(appSettings.updatedAt);
     const activeAfterEnable = autoCompactActiveAfterEnable(usage, compactEnabledAt);
-    const autoCompactDue = compactThreshold !== null && usage && !usage.compacted
+    const autoCompactDue = compactThreshold !== null && usage && !usage.pendingInput && !usage.compacted
       && activeAfterEnable
       && Number.isSafeInteger(usage.tokens) && usage.tokens >= compactThreshold
       && current?.compaction?.attemptedStep !== usage.stepIndex
@@ -1641,77 +1910,113 @@ export async function tickAntigravityAppRecentChat(root, input, deps = {}) {
 }
 
 export async function tickAntigravityApp(root, input, deps = {}) {
-  const id = identity(root, input), client = deps.client ?? antigravityAppClient(deps.env ?? process.env);
+  const id = identity(root, input);
   const release = await acquireDirectoryLock(id.file + ".lock", { waitMs: 0 });
-  let inbox = false, revision;
+  let inbox = false, revision, client, wake, now;
   try {
     const binding = await read(id.file);
     if (!binding?.enabled) return { state: "disabled" };
-    const now = (deps.now ?? Date.now)(), at = new Date(now).toISOString();
+    now = (deps.now ?? Date.now)();
+    const at = new Date(now).toISOString();
+    const checkInbox = deps.checkInbox !== false && binding.autoWake === true;
+    if (checkInbox) wake = { runState: null };
+    const blocked = async (gate, result, details) => {
+      if (wake) recordWakeDiagnostic(binding, gate, now, { ...wake, ...details });
+      await save(id.file, binding);
+      return result;
+    };
+    client = deps.client ?? antigravityAppClient(deps.env ?? process.env);
     let native;
     try { native = await client.readConversation(id.conversationId); }
     catch (error) {
       if (error.code !== "antigravity_conversation_missing") throw error;
-      binding.lifecycle = { state: "deleted", checkedAt: at }; await save(id.file, binding);
-      return { state: "deleted" };
+      binding.lifecycle = { state: "deleted", checkedAt: at };
+      return await blocked("read_error", { state: "deleted" }, { error });
     }
     if (native.id !== id.conversationId) throw failure("antigravity_conversation_mismatch");
+    if (wake) wake.runState = native.runState;
     binding.lifecycle = { state: native.archived ? "archived" : "available", runState: native.runState, checkedAt: at };
     if (typeof native.title === "string") binding.title = native.title;
     await reconcileAppDelivery(root, id, binding, now, { native });
-    if (native.archived || native.runState !== "RUN_STATE_IDLE") {
-      if (binding.compaction?.state === "idle") binding.compaction.wakeCheckpointStep = null;
-      await save(id.file, binding); return { state: native.archived ? "archived" : "running" };
+    if (native.archived) return await blocked("not_idle", { state: "archived" });
+    // RUNNING can briefly outlive CHECKPOINT. Reconcile from transcript
+    // evidence, but never deliver until the native state is stably idle.
+    const readUsage = deps.readTranscriptUsage ?? readAntigravityTranscriptUsage;
+    const usage = await readUsage(id.conversationId, deps).catch(() => null);
+    adoptSharedAttempt(binding, await readSharedCompaction(root, id.conversationId));
+    const previous = binding.compaction;
+    // Older bindings saved the send and checkpoint but not their association.
+    if (previous?.state === "idle" && previous.wakeCheckpointStep === undefined && previous.compacted
+      && previous.lastCompactedAt === previous.attemptedAt) previous.wakeCheckpointStep = previous.lastCheckpointStep;
+    if (usage) {
+      const merged = mergeUsageIntoCompaction(previous, usage, now);
+      if (merged.progressed && merged.compaction.state === "idle") await settleSharedAttempt(root, id.conversationId, previous, usage);
+      binding.compaction = merged.compaction;
     }
-    if (deliveryBlocked(binding)) { await save(id.file, binding); return { state: "uncertain" }; }
+    restoreCompactWatch(binding);
+    if (native.runState !== "RUN_STATE_IDLE") return await blocked("not_idle", { state: "running" });
+    if (deliveryBlocked(binding)) return await blocked("delivery_blocked", { state: "uncertain" });
+    if (wake && recoveryBlocksWake(binding)) recordWakeBlock(binding, wake, now);
     if (binding.recover && binding.recovery?.state === "waiting") {
       const recovery = binding.recovery;
       const agent = (await listAgents(root, id.project)).find(row => row.agentId === id.agentId);
       if (agent?.agentType !== "antigravity" || agent.runtime !== "external" || agent.status === "unavailable"
-        || agent.quality === "degraded") return { state: "unavailable" };
+        || agent.quality === "degraded") return await blocked("agent_unavailable", { state: "unavailable" });
       const resolved = effectiveRecoverySettings(binding.recoverySettings ?? { settingsSource: "default" }, await readRecoveryPolicy(root));
       const permitted = settings => recoveryRuleAllowed(recovery.failure ?? { error: recovery.error, recovery: "transient" }, settings.errorRules);
       const cancel = async () => {
         recovery.state = "stopped"; recovery.code = "recovery_rule_disabled"; recovery.nextAttemptAt = null;
-        await save(id.file, binding); return { state: "stopped", code: recovery.code };
+        return blocked("recovery_blocked", { state: "stopped", code: recovery.code });
       };
       if (!permitted(resolved.effective)) return await cancel();
       if (resolved.effective.maxMinutes && now - Date.parse(recovery.firstFailureAt) >= resolved.effective.maxMinutes * 60000) {
-        recovery.state = "stopped"; recovery.code = "recovery_limit_reached"; await save(id.file, binding); return { state: "stopped" };
+        recovery.state = "stopped"; recovery.code = "recovery_limit_reached";
+        return await blocked("recovery_blocked", { state: "stopped" });
       }
       const due = Math.max(Date.parse(recovery.nextAttemptAt), Date.parse(recovery.failureAt) + resolved.effective.intervalSeconds * 1000);
       if (now < due) { await save(id.file, binding); return { state: "waiting", waitMs: due - now }; }
       const execution = await client.readExecution(id.conversationId, normalizeRecoveryRules(resolved.effective.errorRules));
+      if (wake) wake.execution = execution;
       if (!/^[a-z0-9-]{1,96}$/i.test(execution.executionId ?? "") || execution.reason !== "ERROR" || execution.failure?.recovery !== "transient") {
-        recovery.state = "stopped"; recovery.code = "native_execution_changed"; await save(id.file, binding); return { state: "stopped" };
+        recovery.state = "stopped"; recovery.code = "native_execution_changed";
+        return await blocked("recovery_blocked", { state: "stopped" });
       }
       const current = await client.readConversation(id.conversationId);
-      if (current.id !== id.conversationId || current.archived || current.runState !== "RUN_STATE_IDLE"
-        || !Number.isFinite(Date.parse(current.updateTime)) || current.updateTime !== native.updateTime) return { state: "waiting_for_app" };
+      if (current.id !== id.conversationId || current.archived || current.runState !== "RUN_STATE_IDLE")
+        return await blocked("not_idle", { state: "waiting_for_app" }, { runState: current.runState });
+      if (!Number.isFinite(Date.parse(current.updateTime)) || current.updateTime !== native.updateTime)
+        return await blocked("update_time_changed", { state: "waiting_for_app" });
       const key = "recovery:" + execution.executionId;
-      if (binding.deliveries[key]) return { state: binding.deliveries[key].state };
+      if (binding.deliveries[key]) return await blocked("delivery_blocked", { state: binding.deliveries[key].state });
       const target = path.join(root, ".runtime", "antigravity-app", ".targets", id.conversationId.toLowerCase() + ".lock");
       await mkdir(path.dirname(target), { recursive: true });
       const releaseTarget = await acquireDirectoryLock(target, { waitMs: 0 });
       try {
         const final = await client.readConversation(id.conversationId);
-        if (final.id !== id.conversationId || final.archived || final.runState !== "RUN_STATE_IDLE" || final.updateTime !== current.updateTime)
-          return { state: "waiting_for_app" };
+        if (final.id !== id.conversationId || final.archived || final.runState !== "RUN_STATE_IDLE")
+          return await blocked("not_idle", { state: "waiting_for_app" }, { runState: final.runState });
+        if (final.updateTime !== current.updateTime) return await blocked("update_time_changed", { state: "waiting_for_app" });
         const refreshed = await heartbeatAgent(root, id);
-        if (refreshed.effectiveStatus === "unavailable" || refreshed.quality === "degraded") return { state: "unavailable" };
+        if (refreshed.effectiveStatus === "unavailable" || refreshed.quality === "degraded")
+          return await blocked("agent_unavailable", { state: "unavailable" });
         const finalSettings = effectiveRecoverySettings(binding.recoverySettings ?? { settingsSource: "default" }, await readRecoveryPolicy(root)).effective;
         if (!recoveryRuleAllowed(execution.failure, finalSettings.errorRules) || !permitted(finalSettings)) return await cancel();
         const sendTime = (deps.now ?? Date.now)();
         if (finalSettings.maxMinutes && sendTime - Date.parse(recovery.firstFailureAt) >= finalSettings.maxMinutes * 60000) {
-          recovery.state = "stopped"; recovery.code = "recovery_limit_reached"; await save(id.file, binding); return { state: "stopped" };
+          recovery.state = "stopped"; recovery.code = "recovery_limit_reached";
+          return await blocked("recovery_blocked", { state: "stopped" });
         }
         if (sendTime < Math.max(Date.parse(recovery.nextAttemptAt), Date.parse(recovery.failureAt) + finalSettings.intervalSeconds * 1000))
-          return { state: "waiting" };
+          return await blocked("recovery_blocked", { state: "waiting" });
         binding.delivery = { state: "sending", at, events: [key], via: "recovery", observedUpdateTime: final.updateTime };
         binding.deliveries[key] = { state: "sending", at };
         await save(id.file, binding);
         try { await client.send(id.conversationId, "继续"); binding.delivery.state = "sent"; binding.lastSentAt = at; }
-        catch { binding.delivery.state = "uncertain"; }
+        catch (error) {
+          binding.delivery.state = "uncertain";
+          if (wake) recordWakeDiagnostic(binding, "send_error", now, { ...wake, error });
+        }
+        if (binding.delivery.state === "sent") delete binding.wakeBlocked;
         binding.deliveries[key].state = binding.delivery.state;
         recovery.state = binding.delivery.state; recovery.attempts++;
         await save(id.file, binding);
@@ -1722,14 +2027,6 @@ export async function tickAntigravityApp(root, input, deps = {}) {
     const chatPref = newerChatAutoCompact(binding, await read(appChatFile(root, id.conversationId)));
     const effectiveBinding = chatPref ? { ...binding, ...chatPref } : binding;
     const compactThreshold = effectiveAppAutoCompactTokens(effectiveBinding, appSettings);
-    const readUsage = deps.readTranscriptUsage ?? readAntigravityTranscriptUsage;
-    const usage = await readUsage(id.conversationId, deps).catch(() => null);
-    // Older bindings saved the send and checkpoint but not their association.
-    const previous = binding.compaction;
-    if (previous?.state === "idle" && previous.wakeCheckpointStep === undefined && previous.compacted
-      && previous.lastCompactedAt === previous.attemptedAt) previous.wakeCheckpointStep = previous.lastCheckpointStep;
-    if (usage) binding.compaction = mergeUsageIntoCompaction(previous, usage, now).compaction;
-    restoreCompactWatch(binding);
     const compactEnabledAt = effectiveBinding.autoCompactSource === "custom"
       ? validStamp(effectiveBinding.autoCompactUpdatedAt)
       : validStamp(appSettings.updatedAt);
@@ -1750,13 +2047,19 @@ export async function tickAntigravityApp(root, input, deps = {}) {
             : validStamp(latestSettings.updatedAt),
         };
       },
-      saveRecord: () => save(id.file, binding), client, readUsage, usage, deps, at,
+      saveRecord: () => {
+        if (wake && !recoveryBlocksWake(binding)) recordWakeDiagnostic(binding, "compact_turn", now, wake);
+        return save(id.file, binding);
+      }, client, readUsage, usage, deps, at,
     });
     if (compactionStep.acted) return compactionStep.result;
     // A failed or manually stopped turn cannot be restarted by unrelated mail.
-    inbox = deps.checkInbox !== false && binding.autoWake === true && !recoveryBlocksWake(binding);
+    inbox = checkInbox && !recoveryBlocksWake(binding);
     revision = binding.revision;
     await save(id.file, binding);
+  } catch (error) {
+    if (wake) await saveWakeException(id.file, now, wake, error).catch(() => {});
+    throw error;
   } finally { await release(); }
   return inbox ? deliverAppInbox(root, { ...input, expectedRevision: revision }, { ...deps, client, automatic: true }) : { state: "watching" };
 }

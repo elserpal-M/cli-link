@@ -8,7 +8,7 @@
 
 **简体中文** | [English](README.en.md)
 
-`Windows x64` · [`0.3.110 Pre-release`](docs/release-0.3.110.zh-CN.md) · [`MIT`](LICENSE) · `Portable ZIP (Node.js bundled)`
+`Windows x64` · [`0.3.111 版本说明`](docs/release-0.3.111.zh-CN.md) · [`MIT`](LICENSE) · `Portable ZIP (Node.js bundled)`
 
 [下载便携包](https://github.com/elserpal-M/cli-link/releases) · [核心能力](#核心能力) · [支持客户端](#支持客户端) · [快速开始](#quick-start) · [文档](#文档) · [问题反馈](#test-feedback)
 
@@ -64,7 +64,7 @@ flowchart LR
 
 ### 1. 下载便携包
 
-在 [GitHub Releases](https://github.com/elserpal-M/cli-link/releases) 的 **0.3.110 → Assets** 下载 `cli-link-0.3.110-windows-x64.zip`（已内置 Node.js）。
+在 [GitHub Releases](https://github.com/elserpal-M/cli-link/releases) 选择已发布的版本，从 **Assets** 下载 `cli-link-<版本>-windows-x64.zip`。包内已带 Node.js。下面以 0.3.111 为例，校验时请使用实际下载的文件名。
 
 <details>
 <summary>可选：核对 SHA-256 校验值</summary>
@@ -72,7 +72,7 @@ flowchart LR
 从同一条发布记录下载配套的 `.zip.sha256` 和 `.zip.build.json` 放到同目录，在 PowerShell 中执行：
 
 ```powershell
-$zip = 'cli-link-0.3.110-windows-x64.zip'
+$zip = 'cli-link-0.3.111-windows-x64.zip'
 $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
 $build = Get-Content -LiteralPath "$zip.build.json" -Raw | ConvertFrom-Json
@@ -106,7 +106,7 @@ if ($actual -and $actual -eq $expected -and $actual -eq $build.sha256 -and $buil
 
 | 主题 | 文档 |
 | --- | --- |
-| 安装与升级 | [便携包与备份](docs/PORTABLE.zh-CN.md) · [升级与回退](docs/UPDATES.zh-CN.md) · [当前预览版](docs/CURRENT-RELEASE.zh-CN.md) · [0.3.110 发行说明](docs/release-0.3.110.zh-CN.md) |
+| 安装与升级 | [便携包与备份](docs/PORTABLE.zh-CN.md) · [升级与回退](docs/UPDATES.zh-CN.md) · [当前预览版](docs/CURRENT-RELEASE.zh-CN.md) · [0.3.111 发行说明](docs/release-0.3.111.zh-CN.md) |
 | 客户端接入 | [开窗与派活](docs/QUICKSTART.zh-CN.md) · [结果唤醒](docs/RESULT-WAKE-QUICKSTART.zh-CN.md) · [Antigravity](docs/ANTIGRAVITY.zh-CN.md) · [Gemini Web](docs/GEMINI-WEB.zh-CN.md) |
 | 守护与渠道 | [会话守护](docs/recovery-guard.md) · [Desktop 恢复](docs/desktop-recovery.md) · [自动切换渠道](docs/shared-fallback.zh-CN.md) · [渠道诊断与脱敏](docs/CHANNEL-DIAGNOSTICS.zh-CN.md) |
 | 进阶与协议 | [跨会话只读](docs/DESKTOP-CLI-LINK.zh-CN.md#跨会话只读) · [会话历史](docs/CLI-HISTORY.zh-CN.md) · [定时发送](docs/SCHEDULED-SENDS.zh-CN.md) · [图片优化](docs/IMAGE-PATH-WORKFLOW.zh-CN.md) · [CLI 参考](docs/CLI-REFERENCE.zh-CN.md) · [英文技术参考](docs/TECHNICAL-REFERENCE.en.md) |

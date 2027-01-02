@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { projectRequestMetadata, requestMetadata } from "../src/capture-metadata.mjs";
+import { previewCodexRelayError } from "../src/codex-relay-rules.mjs";
 
 const source = await readFile(new URL("../web/channel-diagnostics.js", import.meta.url), "utf8");
 
@@ -23,7 +24,8 @@ function load(api = {}) {
   const document = { createElement: tag => new Element(tag), documentElement: { lang: "zh" }, body: new Element("body") };
   const context = vm.createContext({ document, crypto, ...api });
   vm.runInContext(`${source.replace(/^import .*$/gm, "").replace(/^export /gm, "")}
-globalThis.api = { document, diagnosticTranslations, transportExplanation, createDiagnosticRecords, createDesktopConversationDiagnostics, createDesktopDiagnosticsPanel };`, context);
+globalThis.api = { document, diagnosticTranslations, transportExplanation, createDiagnosticRecords,
+  createDesktopConversationDiagnostics, createDesktopDiagnosticsPanel, createHandoffCheck, handoffReasons };`, context);
   return context.api;
 }
 const walk = node => [node, ...node.children.flatMap(walk)];
@@ -33,6 +35,151 @@ const t = (text, values = {}) => {
   for (const [key, item] of Object.entries(values)) value = value.replaceAll(`{${key}}`, String(item));
   return value;
 };
+
+test("handoff checks read only on click, distinguish unknown from zero and translate without re-reading", async () => {
+  const api = load(), calls = [];
+  const window = { id: "a", project: "p", runId: "run", nativeSessionId: "session", revision: 1 };
+  let result = { reason: "thresholds_disabled", metrics: { turns: 0, lastInputTokens: null, reason: "turn_in_progress" } };
+  const view = api.createHandoffCheck({ t: key => api.document.documentElement.lang === "zh" ? t(key) : key,
+    load: async target => { calls.push(target); return result; } });
+  const button = view.element.children[0], text = () => walk(view.element).map(node => node.textContent).join(" ");
+  for (const key of Object.values(api.handoffReasons)) assert.ok(zh[key], key);
+  view.show(window);
+  view.show({ ...window });
+  assert.equal(calls.length, 0);
+  assert.equal(button.textContent, "检查接力");
+  await button.onclick();
+  assert.equal(calls.length, 1);
+  assert.deepEqual({ ...calls[0] }, { id: "a", project: "p", runId: "run", nativeSessionId: "session" });
+  assert.match(text(), /已完成轮数 0 · 最近输入 token 暂无数据/);
+  assert.match(text(), /自动接力未开启 · 本回合进行中/);
+  api.document.documentElement.lang = "en";
+  view.show(window);
+  assert.match(text(), /Automatic handoff is off/);
+  assert.equal(calls.length, 1);
+  result = { reason: "below_threshold", thresholds: { maxTurns: 5, maxInputTokens: 40000 },
+    metrics: { turns: 4, lastInputTokens: 21000, reason: null } };
+  await button.onclick();
+  assert.match(text(), /Completed turns 4 \/ 5 · Last input tokens 21,000 \/ 40,000/);
+  assert.match(text(), /Below threshold/);
+  api.document.documentElement.lang = "zh";
+  for (const [turnsConfidence, label] of [["estimated", /估计轮数 999/], ["incomplete", /历史不完整，轮数待核实/]]) {
+    result = { reason: "metrics_unconfirmed", thresholds: { maxTurns: 100 }, metrics: { turnsConfidence, turns: 999, reason: null } };
+    await button.onclick();
+    assert.match(text(), label);
+    assert.doesNotMatch(text(), /已完成轮数|已达到|\/ 100|会话数据暂不可读/);
+  }
+  api.document.documentElement.lang = "en";
+  result = { reason: "PRIVATE_REASON", metrics: { turns: null, lastInputTokens: "PRIVATE_VALUE", reason: "PRIVATE_ERROR" } };
+  await button.onclick();
+  assert.match(text(), /Unable to check handoff/);
+  assert.doesNotMatch(text(), /PRIVATE|Below threshold/);
+});
+
+test("the on-demand rule preview stays in the page and discards samples when closed or reassigned", async () => {
+  const api = load();
+  let imports = 0, reads = 0;
+  const view = api.createHandoffCheck({ t: key => api.document.documentElement.lang === "zh" ? t(key) : key,
+    loadRules: async () => { imports++; return { previewCodexRelayError }; }, load: () => { reads++; } });
+  const row = { project: "p", id: "a", runId: "r", nativeSessionId: "s", revision: 5 };
+  const [, toggle, , area] = view.element.children;
+  view.show(row);
+  assert.equal(imports, 0);
+  assert.equal(toggle.textContent, "试判接力规则");
+  assert.equal(area.hidden, true);
+  await toggle.onclick();
+  const [input, result] = area.children;
+  assert.equal(toggle.attributes["aria-expanded"], "true");
+  assert.equal(input.autocomplete, "off");
+  assert.equal(input.spellcheck, false);
+  assert.equal(input.attributes["aria-label"], input.placeholder);
+  for (const [sample, message] of [["当前会话已达 100 轮上限", "匹配 · 会话达到上限"],
+    ['{"message":"upstream_timeout PRIVATE","error":{"code":"session_turn_limit"}}', "不接力 · 连接失败或超时"],
+    ["unsupported compact", "匹配 · 不支持上下文压缩"], ["HTTP 429", "不接力 · 请求限流"],
+    ['{"status":401}', "不接力 · 权限或策略限制"], ['{"status":402}', "不接力 · 额度或计费问题"],
+    ['{"status":503}', "不接力 · 服务异常"], ["{", "报错格式无法识别"],
+    ["x".repeat(65537), "报错过长，无法试判"], ["<img src=PRIVATE>", "未匹配接力规则"], ["", ""]]) {
+    input.value = sample;
+    input.oninput();
+    assert.equal(result.textContent, message);
+    assert.equal(result.hidden, !sample);
+    assert.doesNotMatch(walk(area).map(x => x.textContent).join(" "), /PRIVATE/);
+  }
+  input.value = "HTTP 429 PRIVATE";
+  input.oninput();
+  api.document.documentElement.lang = "en";
+  view.show({ ...row, revision: 6 });
+  assert.equal(result.textContent, "No handoff · Rate limit");
+  assert.equal(imports, 1);
+  await toggle.onclick();
+  assert.equal(input.value, "");
+  assert.equal(area.children.length, 0);
+  for (const next of [{ ...row, nativeSessionId: "other" }, { ...row, runId: "other" }, { ...row, project: "other" }, null]) {
+    view.show(row);
+    await toggle.onclick();
+    const [field] = area.children;
+    field.value = "PRIVATE";
+    field.oninput();
+    view.show(next);
+    assert.equal(field.value, "");
+    assert.equal(area.hidden, true);
+    assert.equal(area.children.length, 0);
+  }
+  assert.equal(reads, 0);
+});
+
+test("a delayed or failed module load cannot open a rule preview in another window", async () => {
+  const pending = [];
+  const view = load().createHandoffCheck({ t, load: () => assert.fail("no dashboard read"),
+    loadRules: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) });
+  const [, toggle, , area] = view.element.children;
+  view.show({ id: "one" });
+  const first = toggle.onclick();
+  view.show({ id: "two" });
+  pending[0].resolve({ previewCodexRelayError });
+  await first;
+  assert.equal(area.hidden, true);
+  assert.equal(area.children.length, 0);
+  const failed = toggle.onclick();
+  pending[1].reject(new Error("PRIVATE"));
+  await failed;
+  assert.equal(area.children[0].textContent, "暂时无法加载规则");
+  assert.equal(area.children.length, 1);
+});
+
+test("late handoff checks cannot cross windows, reopened details or session changes", async () => {
+  const pending = [], window = { id: "first", project: "a", runId: "run", nativeSessionId: "session" };
+  const view = load().createHandoffCheck({ t, load: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) });
+  const button = view.element.children[0], text = () => walk(view.element).map(node => node.textContent).join(" ");
+  view.show(window);
+  const first = button.onclick();
+  assert.equal(button.disabled, true);
+  await button.onclick();
+  assert.equal(pending.length, 1);
+  view.show({ ...window, project: "b" });
+  const second = button.onclick();
+  pending[0].resolve({ reason: "token_threshold" });
+  await first;
+  assert.equal(button.disabled, true);
+  assert.doesNotMatch(text(), /已达到/);
+  pending[1].resolve({ reason: "metrics_unconfirmed", metrics: { reason: "rollout_too_large" } });
+  await second;
+  assert.match(text(), /会话记录超出读取上限/);
+  view.show({ ...window, project: "b", nativeSessionId: "new" });
+  assert.doesNotMatch(text(), /读取上限/);
+  const third = button.onclick();
+  view.show(null);
+  assert.equal(view.element.hidden, true);
+  view.show(window);
+  pending[2].reject(new Error("PRIVATE_ERROR"));
+  await third;
+  assert.doesNotMatch(text(), /PRIVATE|暂时无法/);
+  const fourth = button.onclick();
+  pending[3].reject(Object.assign(new Error("PRIVATE_ERROR"), { code: "terminal_changed" }));
+  await fourth;
+  assert.match(text(), /会话已变化/);
+  assert.doesNotMatch(text(), /PRIVATE/);
+});
 
 test("diagnostics name a reported policy category without exposing raw or unknown values", () => {
   for (const [code, label] of [["cyber_policy", "Cyber 拦截"], ["content_filter", "内容过滤"], ["safety_policy", "安全策略"],

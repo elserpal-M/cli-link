@@ -431,6 +431,78 @@ test("Claude discovery, search and reading agree on the latest valid recording",
   assert.deepEqual(read.messages.map(entry => entry.text), ["Current message"]);
 });
 
+test("exact session lookup finds older Claude recordings without matching a UUID in a title", async t => {
+  const f = await makeFixture(t), id = f.ids.claudeId;
+  await configureSessionAccessPolicy(f.root, { expectedRevision: 0, enabled: true, allowedClients: ["claude"] });
+  const dir = path.dirname(f.claudeFile);
+  await utimes(f.claudeFile, 1000, 1000);
+  const other = randomUUID(), missing = randomUUID();
+  for (let i = 0; i < 300; i++) {
+    const sessionId = i ? randomUUID() : other;
+    const row = { type: "user", sessionId, cwd: "D:/fixture", message: { role: "user", content: "Newer" } };
+    await writeFile(path.join(dir, sessionId + ".jsonl"), JSON.stringify(row) + "\n" + JSON.stringify({
+      type: "custom-title", sessionId, customTitle: i ? "Recent" : "Reference " + id + " " + missing }));
+  }
+  const list = query => listReadableSessions(f.root, { client: "claude", query }, f.deps);
+  const result = await list("claude:" + id.toUpperCase());
+  assert.deepEqual(result.sessions.map(s => s.sessionId), [id]);
+  assert.equal(result.truncated, false);
+  assert.deepEqual((await list("Reference")).sessions.map(s => s.sessionId), [other]);
+  assert.deepEqual(await list(missing), { sessions: [], truncated: false,
+    sources: [{ client: "claude", available: true, exactLookupStatus: "recording_unavailable" }] });
+  await rename(dir, path.join(f.base, "offline"));
+  await fs.rmdir(path.dirname(dir));
+  assert.deepEqual((await list(id)).sources, [{ client: "claude", available: false, exactLookupStatus: "source_unavailable" }]);
+});
+
+test("exact session lookup intersects grants without revealing unrelated Claude or Codex titles", async t => {
+  const f = await makeFixture(t), id = f.ids.claudeId, shared = randomUUID(), missing = randomUUID();
+  await configureSessionAccessPolicy(f.root, { expectedRevision: 0, allowSessionId: "claude:" + shared });
+  await configureSessionAccessPolicy(f.root, { expectedRevision: 1, allowSessionId: "codex-cli:" + f.ids.codexCliId });
+  const termDir = path.join(f.root, ".runtime", "terminals", "test");
+  await mkdir(termDir, { recursive: true });
+  const tid = randomUUID(), title = "Reference " + id + " " + missing;
+  await writeFile(path.join(termDir, tid + ".json"), JSON.stringify({ id: tid, project: "test", agentType: "codex",
+    nativeSessionId: f.ids.codexCliId, title }));
+  const db = new DatabaseSync(path.join(f.deps.desktopHome, "state_5.sqlite"));
+  try { db.prepare("UPDATE threads SET name=? WHERE id=?").run(title, f.ids.codexCliId); } finally { db.close(); }
+  await writeFile(path.join(path.dirname(f.claudeFile), shared + ".jsonl"), [
+    { type: "custom-title", sessionId: shared, customTitle: title },
+    { type: "user", sessionId: shared, message: { role: "user", content: "Shared" } },
+  ].map(JSON.stringify).join("\n"));
+  const list = query => listReadableSessions(f.root, { query }, f.deps);
+  for (const query of [id, missing]) {
+    const result = await list(query);
+    assert.deepEqual(result.sessions.map(s => s.sessionId), []);
+    assert.ok(result.sources.every(row => !Object.hasOwn(row, "exactLookupStatus")));
+  }
+  assert.deepEqual((await list(shared)).sessions.map(s => s.sessionId), [shared]);
+  assert.deepEqual((await list(f.ids.codexCliId)).sessions.map(s => s.sessionId), [f.ids.codexCliId]);
+  assert.equal((await list("Reference")).sessions.length, 2);
+  await configureSessionAccessPolicy(f.root, { expectedRevision: 2, enabled: true, allowedClients: ["codex-cli"] });
+  assert.deepEqual((await list("codex-cli:" + missing)).sessions, []);
+});
+
+test("panel discovery verifies a binding's file, project and version and retains older unversioned records", async t => {
+  const f = await makeFixture(t), id = randomUUID(), nativeSessionId = randomUUID();
+  await configureSessionAccessPolicy(f.root, { expectedRevision: 0, allowSessionId: "codex-cli:" + nativeSessionId });
+  const dir = path.join(f.root, ".runtime", "terminals", "work");
+  await mkdir(dir, { recursive: true });
+  const record = { id, agentType: "codex", nativeSessionId, project: "work" };
+  const list = async () => (await listReadableSessions(f.root, { query: "codex-cli:" + nativeSessionId }, f.deps)).sessions;
+  const file = path.join(dir, id + ".json");
+  await writeFile(path.join(dir, randomUUID() + ".json"), JSON.stringify(record));
+  assert.deepEqual(await list(), []);
+  for (const change of [{ project: "other" }, { schemaVersion: 99 }, { nativeSessionId: [nativeSessionId] }]) {
+    await writeFile(file, JSON.stringify({ ...record, ...change }));
+    assert.deepEqual(await list(), []);
+  }
+  for (const version of [{}, { schemaVersion: 1 }]) {
+    await writeFile(file, JSON.stringify({ ...record, ...version }));
+    assert.deepEqual((await list()).map(row => row.sessionId), [nativeSessionId]);
+  }
+});
+
 test("all modes keep only public messages, accept Desktop phases and preserve short final replies", async t => {
   const f = await makeFixture(t);
   await configureSessionAccessPolicy(f.root, { expectedRevision: 0, enabled: true });

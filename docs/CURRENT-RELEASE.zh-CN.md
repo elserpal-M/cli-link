@@ -1,14 +1,14 @@
 <a name="cli-link-03110--windows-x64-测试候选"></a><a name="cli-link-03110-·-windows-x64-测试候选"></a>
 
-# CLI Link 0.3.110 · Windows x64 公开预发行版
+# CLI Link 0.3.111 · Windows x64 测试候选
 
-[下载便携包](https://github.com/elserpal-M/cli-link/releases) · [完整变更与已知限制](release-0.3.110.zh-CN.md) · [问题反馈](https://github.com/elserpal-M/cli-link/issues)
+[下载便携包](https://github.com/elserpal-M/cli-link/releases) · [完整变更与已知限制](release-0.3.111.zh-CN.md) · [问题反馈](https://github.com/elserpal-M/cli-link/issues)
 
-同一个版本号可能有多次构建。请从同一条发布记录的 **Assets** 手动下载 `cli-link-0.3.110-windows-x64.zip` 及同名的 `.zip.sha256` 和 `.zip.build.json`，不要混用不同批次的文件。面板的自动更新检查只查稳定版。
+公开下载以 GitHub Releases 已列出的版本为准。试用本候选时，请把 `cli-link-0.3.111-windows-x64.zip` 和同批 `.zip.sha256`、`.zip.build.json` 放在同一目录。面板只自动检查稳定版。
 
 ## 从第一份结果开始
 
-1. **核对并启动。** 在下载目录用 PowerShell 运行 `Get-FileHash -Algorithm SHA256 -LiteralPath .\cli-link-0.3.110-windows-x64.zip`。结果与 `.zip.sha256` 首列和 `.zip.build.json` 的 `sha256` 一致后，完整解压到可写目录，双击 `Start.cmd`。在「更多 → 版本更新」核对运行中的构建标识与 `.zip.build.json` 的 `releaseId`。换包前先[备份配置和数据](PORTABLE.zh-CN.md#升级和备份)。
+1. **核对并启动。** 在下载目录用 PowerShell 运行 `Get-FileHash -Algorithm SHA256 -LiteralPath .\cli-link-0.3.111-windows-x64.zip`。结果与 `.zip.sha256` 首列和 `.zip.build.json` 的 `sha256` 一致后，完整解压到可写目录，双击 `Start.cmd`。在「更多 → 版本更新」核对运行中的构建标识与 `.zip.build.json` 的 `releaseId`。换包前先[备份配置和数据](PORTABLE.zh-CN.md#升级和备份)。
 2. **开一个只读窗口。** 按[快速上手](QUICKSTART.zh-CN.md)选择不含私人资料、至少有一次提交的练习仓库。用 Codex CLI 试读时，先选「只读」，再到原生窗口确认 `read-only` 和 `never`。派发任务会使用所选模型渠道，可能产生费用。
 3. **只派一次。** 试试「列出仓库顶层目录并简述用途，不修改文件」。在面板派发，就到「任务记录」查看结果；希望在 Codex Desktop 原聊天收件，就先[连接该聊天](RESULT-WAKE-QUICKSTART.zh-CN.md)，改由它派发。收到提醒后再核对领取和交付回执。
 
@@ -19,7 +19,13 @@
 - **多窗口并发**：常规 Hook 走快速路径，收件箱无需加锁即可读取已提交的消息，减少 32 个窗口并发时的等待。连接池复用空闲连接，TLS 握手瞬断时可在请求发出前重试。
 - **终端分组**：由 Antigravity App（agy App）主控在同一项目打开的受管 CLI 自动合并到一个 Windows Terminal 窗口，每个终端独占一个标签页，会话和任务仍各自独立。
 - **结果收件**：agy App 聊天登记或派活时，自动绑定收件与空闲唤醒。发现近期聊天不等于接入项目；等待审批或手动停止的聊天仍需人工处理。
-- **压缩后唤醒**：agy App 自动执行 `/compact` 后，聊天回到空闲状态即可再次接收唤醒提醒。
+- **压缩后收件。** agy App 自动执行 `/compact` 时，任务回信保留在收件箱。压缩结束后，服务核对聊天进度和空闲状态再唤醒。已在真实长会话的自动压缩后验证：回信可自动投递、签收并只处理一次，欢迎在不同环境继续反馈。
+- **Codex CLI 限额告警。** 受管 Codex CLI 遇到上游单会话轮数上限、上下文上限或拒绝上下文压缩时，按内容去重向主控发送一次告警。因报错终止的回合也能在确认空闲后通过面板安全关闭窗口。
+- **Codex CLI 按需自动接力（默认关闭）。** 可在窗口「诊断」页按窗口显式开启，配置轮次阈值与限额触发。确认回合已结束、无审批阻塞且收件齐备后，自动安全退出旧窗口并拉起新窗口继续，兼容出错回合与被拒绝的自动压缩。
+- **窗口状态。** 已确认退出的受管终端会显示退出。任务摘要单独显示执行是否中断，保留原来的领取记录和尝试次数。
+- [会话守护](recovery-guard.md)会提示仍受阻的 Desktop Goal。普通聊天可以继续，Goal 可能还需要你在 Codex 中手动恢复。
+- [新终端目录](CLI-REFERENCE.zh-CN.md#单独指定新终端的目录)可独立配置。设置之前先确认各启动入口和回退版本兼容。已有窗口继续使用原目录。
+- **本地脱敏。** 改善短认证值、结构化字段和带转义换行的报文处理；增加 Bearer 后常见英文词的防误伤保护，并统一 Authorization 头的重复占位符。已经运行的独立中转需要单独核对版本。
 - **投递状态恢复**：若送达情况不明（`uncertain`），检测到新的聊天活动、任务进展或签收后会恢复后续投递，不会重发旧消息。
 
 ## 这次可以重点试什么
@@ -33,12 +39,12 @@
 - **核对窗口操作。** 关闭受管 Claude Code 或 Codex CLI 终端后，可选择只删一条会话，或彻底删除窗口及其自有会话历史。项目文件和任务报告保留。会话失效、窗口未启动或使用 agy CLI 时，仍可只移除卡片。全站弹窗内拖选文字后在外侧松开，不再误关弹窗。
 - **开启兼容转发。** 新 Codex 渠道可在「渠道诊断」中一键开启。遇到明确的加密工具输出拒绝时，只回退重试一次。
 - **检查渠道设置。** 在「渠道诊断」中按第三方渠道开启[本地出站脱敏](CHANNEL-DIAGNOSTICS.zh-CN.md)（默认关闭）。受管 Codex CLI、Claude Code 和 Antigravity CLI 自动应用；Codex Desktop、Antigravity App 和手动启动的 CLI 需先接入本地代理。Google 官方账号登录不受影响。Claude Code 新建或重开窗口时，面板显式选择的思考强度优先于渠道默认值。
-- **查看窗口与历史。** 按项目、客户端和状态筛选任务，切换到历史记录，核对自动刷新前后的窗口、焦点和滚动位置。使用前请留意[受管 Codex CLI 的插件设置](release-0.3.110.zh-CN.md#受管窗口与任务执行)。
+- **查看窗口与历史。** 按项目、客户端和状态筛选任务，切换到历史记录，核对自动刷新前后的窗口、焦点和滚动位置。使用前请留意[受管 Codex CLI 的插件设置](release-0.3.111.zh-CN.md#受管窗口与任务执行)。
 
 ## 已验证与仍需反馈的场景
 
-已在**真实、已登录的 Gemini Web** 上走通连续接单：当前对话逐项领取新派的研究任务并交回复核。这不代表每种浏览器、模型或外部文件服务都已验证。
+已在**真实、已登录的 Gemini Web** 上走通连续接单：当前对话逐项领取新派的研究任务并交回复核。Antigravity App 自动压缩后的收件也已在真实长会话中验证可自动投递、签收并只处理一次。这不代表每种浏览器、模型或外部文件服务都已验证。
 
 仍想了解：完全退出并重启浏览器后，插件能否恢复目录句柄，是否提示重新授权？在第二台 Windows 电脑上，从匿名下载、首次解压到收到第一份结果，哪一步需要额外操作？Desktop 空闲收件、自然空回复和故障续接的反馈也很有帮助。
 
-请按[试用反馈清单](release-0.3.110.zh-CN.md#试用反馈)在 [GitHub Issues](https://github.com/elserpal-M/cli-link/issues) 报告问题。面板打不开时，请附同批 `.zip.build.json` 的 `releaseId`，不必上传文件。请勿发送密钥、完整配置、聊天正文、数据目录或未经脱敏的日志。
+请按[试用反馈清单](release-0.3.111.zh-CN.md#试用反馈)在 [GitHub Issues](https://github.com/elserpal-M/cli-link/issues) 报告问题。面板打不开时，请附同批 `.zip.build.json` 的 `releaseId`，不必上传文件。请勿发送密钥、完整配置、聊天正文、数据目录或未经脱敏的日志。

@@ -1,6 +1,57 @@
-import { readDesktopDiagnostics, readDesktopDiagnosticRecords, readDesktopDelivery, setDesktopDiagnostics, desktopDiagnosticAction, readChannelRoutes, setChannelRoute } from "/client.js";
+import { readDesktopDiagnostics, readDesktopDiagnosticRecords, readDesktopDelivery, setDesktopDiagnostics, desktopDiagnosticAction, readChannelRoutes, setChannelRoute, checkTerminalHandoff, saveTerminalHandoff } from "/client.js";
 
 export const diagnosticTranslations = {
+  "Check handoff": "检查接力",
+  "Test handoff rules": "试判接力规则",
+  "Close rule test": "收起试判",
+  "Paste an error or JSON. Checked only on this page.": "粘贴报错或 JSON，仅在本页试判",
+  "Unable to load rules": "暂时无法加载规则",
+  "Match · Session limit": "匹配 · 会话达到上限",
+  "Match · Compaction unsupported": "匹配 · 不支持上下文压缩",
+  "No handoff · Rate limit": "不接力 · 请求限流",
+  "No handoff · Connection failure or timeout": "不接力 · 连接失败或超时",
+  "No handoff · Service error": "不接力 · 服务异常",
+  "No handoff · Quota or billing": "不接力 · 额度或计费问题",
+  "No handoff · Access or policy restriction": "不接力 · 权限或策略限制",
+  "No matching rule": "未匹配接力规则",
+  "Invalid error format": "报错格式无法识别",
+  "Error too long to check": "报错过长，无法试判",
+  "Checking handoff…": "正在检查接力…",
+  "Unable to check handoff.": "暂时无法检查接力。",
+  "Completed turns": "已完成轮数",
+  "Estimated turns": "估计轮数",
+  "Incomplete turn history": "历史不完整，轮数待核实",
+  "Last input tokens": "最近输入 token",
+  "No data": "暂无数据",
+  "Automatic handoff is off": "自动接力未开启",
+  "CLI Link handoff is off for this session": "此会话已停用 CLI Link 接力",
+  "Invalid handoff thresholds": "接力阈值无效",
+  "Below threshold": "未达到接力阈值",
+  "Turn threshold reached": "已达到轮数阈值",
+  "Input threshold reached": "已达到输入量阈值",
+  "Both thresholds reached": "两项阈值均已达到",
+  "Input count unavailable": "暂无最近输入量",
+  "Window is not running": "窗口未运行",
+  "Window identity unconfirmed": "窗口身份待确认",
+  "Handoff history unavailable": "接力历史暂不可读",
+  "Handoff already requested": "已申请接力",
+  "Automatic handoff limit reached": "已达自动接力次数上限",
+  "Manual stop requested": "已请求手动停止",
+  "Pending work": "有待处理工作",
+  "Activity unconfirmed": "窗口活动待确认",
+  "Window is busy": "窗口忙碌中",
+  "Task ownership unconfirmed": "任务归属待确认",
+  "Linked task is inactive": "关联任务未在执行",
+  "Queue state unconfirmed": "队列状态待确认",
+  "Pending delivery": "有待处理的投递",
+  "CLI state unconfirmed": "CLI 状态待确认",
+  "Session data unavailable": "会话数据暂不可读",
+  "Session changed. Check again.": "会话已变化，请重新检查。",
+  "Session log unavailable": "会话记录暂不可读",
+  "Session log exceeds the read limit": "会话记录超出读取上限",
+  "Turn in progress": "本回合进行中",
+  "Turn interrupted": "本回合已中断",
+  "Turn status unconfirmed": "回合状态待确认",
   "Check last CLI Link notification": "核对最近一次 CLI Link 通知",
   "Check last incoming chat message": "核对最近一次聊天直发",
   "Recent incoming chat message unconfirmed.": "尚未确认最近的聊天直发。",
@@ -347,6 +398,222 @@ function transportOutcome(result, t) {
   const labels = [relay ? t("Local proxy {status}", { status: relay }) : null, result.http_status ? `HTTP ${result.http_status}` : null, policy ? t(policy) : result.response_state,
     ...[label(problems, result.transport_error), label(phases, result.transport_phase), reason].map(value => value && t(value))];
   return [...new Set(labels.filter(Boolean))].join(" · ") || t("Not reported");
+}
+
+const handoffReasons = {
+  external_handoff: "CLI Link handoff is off for this session",
+  thresholds_disabled: "Automatic handoff is off", thresholds_invalid: "Invalid handoff thresholds",
+  limit_error: "Confirmed session limit or unsupported compaction", below_threshold: "Below threshold", turn_threshold: "Turn threshold reached", token_threshold: "Input threshold reached",
+  turn_and_token_threshold: "Both thresholds reached", token_usage_unavailable: "Input count unavailable",
+  terminal_unavailable: "Window is not running", terminal_unconfirmed: "Window identity unconfirmed",
+  requests_unconfirmed: "Handoff history unavailable", already_requested: "Handoff already requested",
+  auto_handoff_limit: "Automatic handoff limit reached", manual_stop: "Manual stop requested", work_waiting: "Pending work",
+  activity_unconfirmed: "Activity unconfirmed", not_idle: "Window is busy", claim_unconfirmed: "Task ownership unconfirmed",
+  bound_task_inactive: "Linked task is inactive", queue_unconfirmed: "Queue state unconfirmed",
+  queue_pending: "Pending delivery", native_unconfirmed: "CLI state unconfirmed", metrics_unconfirmed: "Session data unavailable",
+  metrics_changed: "Session changed. Check again.", observation_changed: "Session changed. Check again.",
+  terminal_changed: "Session changed. Check again.", session_unavailable: "Session data unavailable",
+  rollout_unavailable: "Session log unavailable", rollout_changed: "Session changed. Check again.",
+  rollout_too_large: "Session log exceeds the read limit", turn_in_progress: "Turn in progress",
+  turn_interrupted: "Turn interrupted", turn_unconfirmed: "Turn status unconfirmed",
+};
+
+const ruleLabels = {
+  session_turn_limit: "Match · Session limit", unsupported_compact: "Match · Compaction unsupported",
+  rate_limit: "No handoff · Rate limit", transport: "No handoff · Connection failure or timeout",
+  upstream: "No handoff · Service error", quota: "No handoff · Quota or billing",
+  access: "No handoff · Access or policy restriction", no_match: "No matching rule",
+  invalid_error: "Invalid error format", too_long: "Error too long to check",
+};
+
+// Load the exact matcher before accepting input. The sample never goes to
+// an API or into a diagnostic record. Discard the editor with its undo history.
+function createRuleTest(t, loadRules) {
+  const area = node("div", null, "handoff-rule-test"), toggle = button("", change);
+  const verdict = node("p", "", "diagnostic-status");
+  verdict.setAttribute("role", "status");
+  let owner, pending, editor, label;
+  function render() {
+    toggle.textContent = t(area.hidden ? "Test handoff rules" : "Close rule test");
+    toggle.setAttribute("aria-expanded", String(!area.hidden));
+    if (editor) {
+      editor.placeholder = t("Paste an error or JSON. Checked only on this page.");
+      editor.setAttribute("aria-label", editor.placeholder);
+    }
+    verdict.textContent = label ? t(label) : "";
+    verdict.hidden = !label;
+  }
+  function close() {
+    if (editor) editor.value = "";
+    editor = pending = label = null;
+    area.replaceChildren();
+    area.hidden = true;
+    render();
+  }
+  async function change() {
+    if (!area.hidden) return close();
+    if (!owner) return;
+    const marker = pending = {};
+    area.hidden = false;
+    render();
+    try {
+      const { previewCodexRelayError } = await loadRules();
+      if (marker !== pending) return;
+      const input = editor = node("textarea");
+      input.rows = 3;
+      input.spellcheck = false;
+      input.autocomplete = "off";
+      input.setAttribute("autocorrect", "off");
+      input.setAttribute("translate", "no");
+      input.oninput = () => {
+        if (input !== editor) return;
+        const result = input.value.trim() && previewCodexRelayError(input.value);
+        label = result && known(ruleLabels, result.ruleId ?? result.reason);
+        render();
+      };
+      area.replaceChildren(input, verdict);
+      render();
+      input.focus();
+    } catch {
+      if (marker !== pending) return;
+      label = "Unable to load rules";
+      area.replaceChildren(verdict);
+      render();
+    }
+  }
+  function show(record) {
+    const next = record && JSON.stringify([record.project, record.id, record.runId, record.nativeSessionId]);
+    if (next !== owner) close();
+    else render();
+    owner = next;
+  }
+  return { toggle, area, show };
+}
+
+// One explicit read for the selected window. Channel refresh and list polling never trigger it.
+function handoffEditor(t, isReadOnly, refresh) {
+  const form = node("form", null, "diagnostic-actions");
+  const enabled = node("input"), caption = node("span"), toggle = node("label"), turns = node("input");
+  const label = node("label"), turnCaption = node("span"), hint = node("p", null, "diagnostic-info");
+  const save = node("button", null, "text-action"), status = node("span");
+  const turnOnly = node("input"), turnOnlyLabel = node("label"), turnOnlyCaption = node("span");
+  status.setAttribute("role", "status");
+  enabled.type = turnOnly.type = "checkbox";
+  turnOnlyLabel.append(turnOnly, turnOnlyCaption);
+  Object.assign(turns, { type: "number", min: "10", max: "500", step: "1", placeholder: "111" });
+  toggle.append(enabled, caption);
+  label.append(turnCaption, turns);
+  form.append(toggle, label, turnOnlyLabel, save, status, hint);
+  let current, key, saving = false;
+  const disabled = () => saving || isReadOnly() || current?.agentType !== "codex" || current.kind === "background"
+    || current.handoffOwner !== "cli-link";
+  function paint() {
+    enabled.disabled = save.disabled = disabled();
+    turns.disabled = disabled() || !enabled.checked;
+    turnOnlyLabel.hidden = !turns.value;
+    turnOnly.disabled = turns.disabled || turnOnlyLabel.hidden;
+    turnOnlyCaption.textContent = t("Use the turn threshold only");
+    caption.textContent = t("Auto-handoff on limit / no-compact");
+    turnCaption.textContent = t("Optional turn threshold (10–500)");
+    save.textContent = t("Save auto-handoff");
+    hint.textContent = t("Off by default. Reopen for managed control. Leave turns blank for limits only. Review or uncertain delivery stops automation; no automatic retry.");
+  }
+  enabled.onchange = turns.oninput = paint;
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (disabled() || !form.reportValidity()) return;
+    const record = current, expected = key;
+    saving = true;
+    paint();
+    status.textContent = t("Submitting...");
+    try {
+      const result = await saveTerminalHandoff(record, { enabled: enabled.checked, onLimitError: !turns.value || !turnOnly.checked,
+        maxTurns: turns.value === "" ? null : turns.valueAsNumber });
+      if (result?.terminal?.id !== record.id || result.terminal.project !== record.project) throw new Error();
+      if (key === expected) { show(result.terminal); status.textContent = t("Auto-handoff settings saved."); }
+    } catch {
+      if (key === expected) status.textContent = t("Check the saved auto-handoff settings before trying again.");
+    } finally {
+      saving = false;
+      paint();
+      await refresh();
+    }
+  };
+  function show(record) {
+    current = record;
+    const next = record && JSON.stringify([record.project, record.id, record.revision, record.handoffOwner]);
+    if (key !== next) {
+      key = next;
+      enabled.checked = record?.handoffSettings?.enabled === true;
+      turns.value = record?.handoffSettings?.maxTurns ?? "";
+      turnOnly.checked = record?.handoffSettings?.onLimitError === false;
+      status.textContent = "";
+    }
+    paint();
+  }
+  return { form, show };
+}
+
+export function createHandoffCheck({ t, isReadOnly = () => true, refresh, load = checkTerminalHandoff, loadRules = () => import("/codex-relay-rules.js") }) {
+  const element = node("div", null, "diagnostic-actions"), check = button("", inspect);
+  const status = node("div", null, "diagnostic-info");
+  const rules = createRuleTest(t, loadRules);
+  const editor = refresh && handoffEditor(t, isReadOnly, refresh);
+  if (editor) element.append(editor.form);
+  status.setAttribute("role", "status");
+  element.append(check, rules.toggle, status, rules.area);
+  let target, key, loading, result, language;
+  function render() {
+    language = document.documentElement.lang;
+    check.disabled = !target || loading || !!editor && (!target.nativeSessionId || isReadOnly());
+    check.textContent = t(loading ? "Checking handoff…" : "Check handoff");
+    status.replaceChildren();
+    if (!result) return;
+    const { metrics, thresholds, reason } = result;
+    if (metrics) {
+      const number = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString(language || undefined) : t("No data");
+      const count = (value, limit) => number(value) + (limit == null ? "" : " / " + number(limit));
+      const turns = metrics.turnsConfidence === "incomplete" ? t("Incomplete turn history")
+        : metrics.turnsConfidence === "estimated" ? t("Estimated turns") + " " + number(metrics.turns)
+        : t("Completed turns") + " " + count(metrics.turns, thresholds?.maxTurns);
+      status.append(node("p", turns + " · " + t("Last input tokens") + " " + count(metrics.lastInputTokens, thresholds?.maxInputTokens)));
+      if (reason === "metrics_unconfirmed" && !metrics.reason && ["estimated", "incomplete"].includes(metrics.turnsConfidence)) return;
+    }
+    const detail = known(handoffReasons, metrics?.reason);
+    const state = known(handoffReasons, reason) ?? "Unable to check handoff.";
+    status.append(node("p", detail && state !== detail
+      ? (reason === "metrics_unconfirmed" ? t(detail) : t(state) + " · " + t(detail)) : t(state)));
+  }
+  async function inspect() {
+    if (!target || loading) return;
+    const current = target;
+    loading = true;
+    result = null;
+    render();
+    let response;
+    try { response = await load(current); }
+    catch (error) { response = { reason: error?.code === "terminal_changed" ? "terminal_changed" : "diagnostics_unavailable" }; }
+    if (current !== target) return;
+    result = response;
+    loading = false;
+    render();
+  }
+  function show(record) {
+    editor?.show(record);
+    const next = record && JSON.stringify([record.project, record.id, record.runId, record.nativeSessionId,
+      record.revision, record.status, record.activity?.updatedAt]);
+    if (key === next && language === document.documentElement.lang) return;
+    rules.show(record);
+    if (key !== next) {
+      key = next;
+      target = record && { id: record.id, project: record.project, runId: record.runId, nativeSessionId: record.nativeSessionId };
+      result = null;
+      loading = false;
+    }
+    element.hidden = !target;
+    render();
+  }
+  return { element, show };
 }
 
 export function createDiagnosticRecords({ t, load, isBusy = () => false, conversation = false }) {

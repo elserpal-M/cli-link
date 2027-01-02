@@ -31,9 +31,19 @@ export function createRecoveryGuard({ t, project, isReadOnly }) {
   };
   const interval = value => value % 60 === 0 ? t("{count} minutes", { count: value / 60 }) : t("{count} seconds", { count: value });
   const summary = (settings, goal = false) => recoveryTimingSummary(settings, t, goal);
-  const reason = item => recoveryMessages[item.reason] || (item.reason === "archived" ? "Archived conversation"
-    : item.reason === "history_unavailable" ? "History unavailable; an existing guard can still be stopped." : null);
+  const reason = item => {
+    const current = recoveryMessages[item.reason] || (item.reason === "archived" ? "Archived conversation"
+      : item.reason === "history_unavailable" ? "History unavailable; an existing guard can still be stopped." : null);
+    if (item.client !== "codex-desktop" || !item.enabled || item.goalStatus !== "blocked"
+      || ["waiting_for_retry", "waiting_for_turn"].includes(item.state)) return current;
+    if (item.goalReason === "policy_rejection" && (!current || item.reason === "desktop_policy_rejection"))
+      return "Goal blocked after a policy refusal. Review the request in Codex before resuming the Goal.";
+    if (!current || item.reason === "desktop_target_unavailable")
+      return "Goal blocked. Review the conversation in Codex before resuming the Goal.";
+    return current;
+  };
   const stuck = item => item.client === "codex-desktop" && item.revision !== null && item.enabled && item.canEnable
+    && item.reason !== "desktop_policy_rejection" && item.goalReason !== "policy_rejection"
     && ["paused", "unavailable", "waiting_for_user"].includes(item.state);
   const channelName = channel => {
     const sameName = policy.channels.filter(c => channelClient(c) === channelClient(channel) && c.name === channel.name);
@@ -198,7 +208,7 @@ export function createRecoveryGuard({ t, project, isReadOnly }) {
         if (!order.has(item.id)) order.set(item.id, order.size);
         if (!passive && typeof item.enabled === "boolean" && (item.revision === null || Number.isSafeInteger(item.revision) && item.revision > 0)
           && unconfirmedWindows.delete(item.id)) results.delete(item.id);
-        const receipt = results.get(item.id), observed = JSON.stringify([item.state,item.reason,item.checkedAt,item.sessionRecovery]);
+        const receipt = results.get(item.id), observed = JSON.stringify([item.state,item.reason,item.goalStatus,item.goalReason,item.checkedAt,item.sessionRecovery]);
         if (receipt?.ok && receipt.observed && receipt.observed !== observed) results.delete(item.id);
         else if (receipt?.ok) receipt.observed = observed;
       }

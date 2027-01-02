@@ -573,25 +573,63 @@ test("archive and confirmed deletion are saved while transport failure is not de
 
 test("native execution reads are incremental and never expose request bodies or raw errors", async () => {
   const id = randomUUID(), offsets = [], env = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:12345", ANTIGRAVITY_CSRF_TOKEN: "secret" };
-  let round = 0;
+  const last = { executionId: "exec-3", terminationReason: "EXECUTOR_TERMINATION_REASON_ERROR",
+    executionError: "Error 503, Message: temporary overload", request: "private request" };
+  let entries = [{ executionId: "exec-1" }, { executionId: "exec-2", terminationReason: "MODEL_STOP" }, last];
   const client = antigravityAppClient(env, { fetch: async (_, options) => {
-    offsets.push(JSON.parse(options.body).executorMetadataOffset); round++;
-    const last = { executionId: "exec-2", terminationReason: "EXECUTOR_TERMINATION_REASON_ERROR", executionError: "Error 503, Message: temporary overload", request: "private request" };
-    const pages = [[{ executionId: "exec-1" }, last], [last], [],
-      [{ executionId: "after-reset", terminationReason: "EXECUTOR_TERMINATION_REASON_USER_CANCELED" }], []];
-    return { ok: true, json: async () => ({ executorMetadata: pages[round - 1] }) };
+    const offset = JSON.parse(options.body).executorMetadataOffset;
+    offsets.push(offset);
+    return { ok: true, json: async () => ({ executorMetadata: entries.slice(offset, offset + 2) }) };
   } });
   for (let i = 0; i < 2; i++) {
     const value = await client.readExecution(id); assert.equal(value.failure.recovery, "transient");
     assert.doesNotMatch(JSON.stringify(value), /private|temporary overload|secret/);
   }
-  assert.deepEqual(offsets, [0, 1]);
+  assert.deepEqual(offsets, [0, 2, 3, 2, 3]);
+  entries = [{ executionId: "after-reset", terminationReason: "EXECUTOR_TERMINATION_REASON_USER_CANCELED" }];
   assert.deepEqual(await client.readExecution(id), { executionId: "after-reset", reason: "USER_CANCELED", failure: null });
+  entries = [];
   assert.deepEqual(await client.readExecution(id), { executionId: null, reason: "", failure: null });
-  assert.deepEqual(offsets, [0, 1, 1, 0, 0]);
+  assert.deepEqual(offsets, [0, 2, 3, 2, 3, 2, 0, 1, 0]);
+  entries = [{ terminationReason: "EXECUTOR_TERMINATION_REASON_UNKNOWN", executionError: { message: last.executionError } }];
+  const ambiguous = await client.readExecution(id);
+  assert.equal(ambiguous.reason, "UNKNOWN");
+  assert.equal(ambiguous.failure.recovery, "transient");
+  assert.doesNotMatch(JSON.stringify(ambiguous), /temporary overload/);
   const missing = code => antigravityAppClient(env, { fetch: async () => ({ ok: false, status: 404, json: async () => ({ code }) }) });
   await assert.rejects(missing("unimplemented").readConversation(id), { code: "antigravity_app_unavailable" });
   await assert.rejects(missing("not_found").readConversation(id), { code: "antigravity_conversation_missing" });
+});
+
+test("execution pagination stops on an ignored offset without execution IDs and keeps the cached tail", async () => {
+  const id = randomUUID(), offsets = [];
+  const client = antigravityAppClient({ ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:12345", ANTIGRAVITY_CSRF_TOKEN: "fixture-csrf" }, {
+    fetch: async (_, options) => {
+      offsets.push(JSON.parse(options.body).executorMetadataOffset);
+      return { ok: true, json: async () => ({ executorMetadata: [{ terminationReason: "SYSTEM_DONE", executionError: {} }] }) };
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await client.readExecution(id), { executionId: null, reason: "SYSTEM_DONE", failure: null });
+  }
+  assert.deepEqual(offsets, [0, 1, 0, 1]);
+});
+
+test("bounded execution pagination resumes at the last entry and stops on an ignored offset", async () => {
+  const id = randomUUID(), offsets = [];
+  const client = antigravityAppClient({ ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:12345", ANTIGRAVITY_CSRF_TOKEN: "fixture" }, {
+    fetch: async (_, options) => {
+      const offset = JSON.parse(options.body).executorMetadataOffset;
+      offsets.push(offset);
+      const index = Math.min(offset, 21);
+      return { ok: true, json: async () => ({ executorMetadata: [{ executionId: `exec-${index}`,
+        terminationReason: index === 21 ? "ERROR" : "MODEL_STOP" }] }) };
+    },
+  });
+  await assert.rejects(client.readExecution(id), { code: "antigravity_execution_incomplete" });
+  assert.deepEqual(offsets, Array.from({ length: 20 }, (_, i) => i));
+  assert.equal((await client.readExecution(id)).reason, "ERROR");
+  assert.deepEqual(offsets.slice(20), [19, 20, 21, 22]);
 });
 
 test("a message queued while the App is offline reaches the existing chat once when the service returns", async () => {
@@ -749,16 +787,21 @@ test("shared guard saves and bulk defaults preserve App receipt switches and exa
   assert.equal(await readFile(otherFile, "utf8"), beforeOther);
 });
 
-async function compactForWake() {
+async function compactForWake({ recent = false } = {}) {
   const f = await fixture({ autoCompactSource: "custom", autoCompactTokens: 100000 });
   const usage = { stepIndex: 10, tokens: 120000, compacted: false, observedAt: new Date(f.deps.now()).toISOString() };
   f.deps.readTranscriptUsage = async () => ({ ...usage });
   f.client.resolveModel = async () => "fixture";
   let commands = 0;
   f.client.compact = async () => { commands++; };
-  assert.equal((await f.tick()).state, "compacted");
+  if (recent) {
+    await configureAntigravityAppSettings(f.root, { expectedRevision: 0, autoCompactTokens: 100000, autoCompactAllRecent: true }, f.deps);
+    assert.equal((await tickAntigravityAppRecentChat(f.root, f.identity, f.deps)).state, "compacted");
+  } else {
+    assert.equal((await f.tick()).state, "compacted");
+    assert.equal((await f.raw()).compaction.state, "sent");
+  }
   assert.equal(commands, 1);
-  assert.equal((await f.raw()).compaction.state, "sent");
   f.advance(1000);
   const checkpoint = new Date(f.deps.now()).toISOString();
   Object.assign(usage, { stepIndex: 12, tokens: null, compacted: true, lastCheckpointStep: 12,
@@ -766,14 +809,439 @@ async function compactForWake() {
   return { f, usage };
 }
 
-test("confirmed auto-compact restores UNKNOWN Stop before or after reconciliation and wakes on compact endings", async () => {
-  for (const reason of ["", "UNSPECIFIED", "COMPACT", "EXECUTOR_TERMINATION_REASON_CHECKPOINT"]) {
-    const { f } = await compactForWake();
-    const stop = () => f.hook("Stop", { fullyIdle: true, terminationReason: "CHECKPOINT" });
-    if (!reason) {
-      await stop();
-      assert.deepEqual((await f.raw()).recovery, { state: "stopped", code: "UNKNOWN" });
+async function preInvocation(f, event = {}) {
+  const outputs = [];
+  await f.hook("PreInvocation", event);
+  const result = await deliverAntigravityAppHook(f.root, f.identity, "PreInvocation",
+    { conversationId: f.identity.conversationId, ...event }, { ...f.deps, emit: output => outputs.push(output) });
+  return { state: result.state, outputs };
+}
+
+async function assertPreserved(f, event) {
+  const { state, outputs } = await preInvocation(f, event);
+  assert.ok(["ignored", "waiting_for_app"].includes(state), state);
+  assert.equal(outputs.length, 0);
+  assert.deepEqual((await f.raw()).deliveries, {});
+}
+
+async function assertWakesOnce(f) {
+  assert.equal((await f.tick()).state, "sent");
+  assert.equal((await f.tick()).state, "empty");
+  assert.equal(f.sends.length, 1);
+  const saved = await f.raw();
+  assert.equal(saved.delivery.via, undefined);
+  assert.deepEqual(Object.values(saved.deliveries).map(item => item.state), ["sent"]);
+  assert.equal(saved.wakeBlocked, undefined);
+}
+
+test("compact PreInvocation never reserves unread mail during binding or recent-chat sends", async () => {
+  for (const recent of [false, true]) {
+    const { f, usage } = await compactForWake({ recent });
+    const checkpoint = { ...usage };
+    Object.assign(usage, { stepIndex: 10, compacted: false, lastCheckpointStep: null, lastCheckpointAt: null });
+    await f.message();
+    const file = recent ? path.join(f.root, ".runtime", "antigravity-app", ".targets", f.identity.conversationId + ".compaction.json") : f.file;
+    const record = JSON.parse(await readFile(file, "utf8"));
+    for (const state of ["sending", "sent"]) {
+      (recent ? record : record.compaction).state = state;
+      await writeFile(file, JSON.stringify(record));
+      await assertPreserved(f);
     }
+    // An idle RPC may still refer to the turn preceding the slash command.
+    assert.notEqual((await f.tick()).state, "sent");
+    await f.hook("Stop", { fullyIdle: true, terminationReason: "UNKNOWN" });
+    Object.assign(usage, checkpoint);
+    if (recent) await tickAntigravityAppRecentChat(f.root, f.identity, f.deps);
+    f.execution.reason = "SLASH_COMMAND";
+    await assertWakesOnce(f);
+    assert.deepEqual((await f.raw()).recovery, { state: "watching", code: "COMPACTED" });
+  }
+});
+
+test("compact PreInvocation recognizes native commands and the latest transcript input only", async () => {
+  const f = await fixture();
+  await f.message();
+  for (const event of [{ prompt: " /compact " }, { slashCommand: { info: { name: "compact" } } },
+    { items: [{ item: { slashCommand: { info: { name: "compact" } } } }] }, { userInput: "/compact focus" }]) {
+    await assertPreserved(f, event);
+  }
+  f.deps.antigravityBrainDir = path.join(f.directory, "brain");
+  const dir = path.join(f.deps.antigravityBrainDir, f.identity.conversationId, ".system_generated", "logs");
+  await mkdir(dir, { recursive: true });
+  const entries = [{ type: "USER_INPUT", step_index: 1, content: "<USER_REQUEST>\n/compact\n</USER_REQUEST>" }];
+  const flush = () => writeFile(path.join(dir, "transcript.jsonl"), entries.map(e => JSON.stringify(e)).join("\n"));
+  await flush(); await assertPreserved(f);
+  entries.push({ type: "CHECKPOINT", step_index: 2 }); await flush();
+  await assertWakesOnce(f);
+  await f.message();
+  entries.push({ type: "USER_INPUT", step_index: 3, content: "Explain /compact" }); await flush();
+  assert.equal((await preInvocation(f, { prompt: "/compactness" })).state, "sent");
+});
+
+test("compact checkpoint survives a late PreInvocation and transient RUNNING without a new step", async () => {
+  for (const recent of [false, true]) {
+    const { f } = await compactForWake({ recent });
+    if (recent) await tickAntigravityAppRecentChat(f.root, f.identity, f.deps);
+    f.execution.reason = "UNKNOWN";
+    await f.tick({ checkInbox: false });
+    await f.message();
+    await assertPreserved(f);
+    assert.equal((await f.raw()).compaction.wakeCheckpointStep, 12);
+    f.native.runState = "RUN_STATE_RUNNING";
+    assert.equal((await f.tick()).state, "running");
+    assert.equal((await f.raw()).compaction.wakeCheckpointStep, 12);
+    f.native.runState = "RUN_STATE_IDLE";
+    await assertWakesOnce(f);
+  }
+});
+
+test("a shared compact receipt pins the first checkpoint even for a lagging project", async () => {
+  for (const observedSend of [false, true]) {
+    const { f, usage } = await compactForWake({ recent: true });
+    f.execution.reason = "UNKNOWN";
+    if (observedSend) await f.tick({ checkInbox: false, readTranscriptUsage: async () => null });
+    await tickAntigravityAppRecentChat(f.root, f.identity, f.deps);
+    await f.message();
+    if (!observedSend) {
+      // The Hook, not a project tick, is the first reader of the shared receipt.
+      await assertPreserved(f);
+      await assertWakesOnce(f);
+    } else {
+      usage.stepIndex = usage.lastCheckpointStep = 15;
+      assert.equal((await f.tick()).state, "waiting_for_app");
+      assert.equal((await f.raw()).compaction.wakeCheckpointStep, null);
+      assert.equal(f.sends.length, 0);
+    }
+  }
+});
+
+test("a fresh ordinary invocation and normal Stop still inject after compact", async () => {
+  const { f } = await compactForWake();
+  await f.tick({ checkInbox: false }); await f.message();
+  assert.equal((await preInvocation(f, { prompt: "next turn" })).state, "sent");
+  assert.equal((await f.raw()).compaction.wakeCheckpointStep, null);
+  await f.message();
+  const event = { ...f.identity, fullyIdle: true, terminationReason: "MODEL_STOP" };
+  const emitted = [];
+  await f.hook("Stop", event);
+  assert.equal((await deliverAntigravityAppHook(f.root, f.identity, "Stop", event,
+    { ...f.deps, emit: output => emitted.push(output) })).state, "sent");
+  assert.equal(emitted[0].decision, "continue");
+  assert.equal(f.sends.length, 0);
+});
+
+test("compact RUNNING at first checkpoint tolerates late invocation and UNKNOWN Stop before idle", async () => {
+  const { f } = await compactForWake();
+  f.native.runState = "RUN_STATE_RUNNING";
+  assert.equal((await f.tick()).state, "running");
+  await f.message(); await assertPreserved(f);
+  await f.hook("Stop", { fullyIdle: true, terminationReason: "UNKNOWN" });
+  assert.deepEqual((await f.raw()).recovery, { state: "watching", code: "COMPACTED" });
+  f.native.runState = "RUN_STATE_IDLE";
+  f.execution.reason = "NO_PLANNER_CALL";
+  await assertWakesOnce(f);
+});
+
+test("a late invocation and Stop distinguish a flushed compact pair from an unrelated checkpoint", async () => {
+  for (const command of [true, false]) {
+    const { f, usage } = await compactForWake();
+    f.deps.antigravityBrainDir = path.join(f.directory, "brain");
+    const dir = path.join(f.deps.antigravityBrainDir, f.identity.conversationId, ".system_generated", "logs");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "transcript.jsonl"), [
+      { step_index: 10, type: "PLANNER_RESPONSE", input_tokens: 120000 },
+      command ? { step_index: 11, type: "USER_INPUT", content: "/compact" }
+        : { step_index: 11, type: "PLANNER_RESPONSE", input_tokens: 200 },
+      { step_index: 12, type: "CHECKPOINT", created_at: usage.lastCheckpointAt },
+    ].map(e => JSON.stringify(e)).join("\n"));
+    delete f.deps.readTranscriptUsage;
+    f.execution.reason = "UNKNOWN"; await f.message();
+    if (command) {
+      await f.tick({ checkInbox: false });
+      await assertPreserved(f);
+      await f.hook("Stop", { fullyIdle: true, terminationReason: "UNKNOWN" });
+      await assertWakesOnce(f);
+    } else {
+      assert.equal((await f.tick()).state, "waiting_for_app");
+      assert.equal((await f.raw()).compaction.wakeCheckpointStep, null);
+      assert.equal(f.sends.length, 0);
+    }
+  }
+});
+
+test("compact checkpoint cannot override a later real user input, tool, failure or cancellation", async () => {
+  for (const signal of ["PreToolUse", "user", "prompt", "failure", "USER_CANCELED", "ERROR", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"]) {
+    const { f, usage } = await compactForWake();
+    f.execution.reason = "UNKNOWN";
+    if (signal === "PreToolUse") await f.hook(signal);
+    else if (signal === "user" || signal === "prompt") {
+      await f.tick({ checkInbox: false });
+      if (signal === "user") {
+        f.deps.antigravityBrainDir = path.join(f.directory, "brain");
+        const dir = path.join(f.deps.antigravityBrainDir, f.identity.conversationId, ".system_generated", "logs");
+        await mkdir(dir, { recursive: true });
+        await writeFile(path.join(dir, "transcript.jsonl"), [
+          { step_index: 12, type: "CHECKPOINT", created_at: usage.lastCheckpointAt },
+          { step_index: 13, type: "USER_INPUT", content: "new turn" },
+        ].map(e => JSON.stringify(e)).join("\n"));
+        delete f.deps.readTranscriptUsage;
+        f.native.runState = "RUN_STATE_RUNNING";
+        await f.tick(); f.native.runState = "RUN_STATE_IDLE";
+      } else await f.hook("PreInvocation", { prompt: "new turn" });
+    } else if (signal === "failure") f.execution.failure = { recovery: "blocked" };
+    else {
+      if (["USER_CANCELED", "MAX_INVOCATIONS"].includes(signal)) {
+        await f.tick({ checkInbox: false });
+        await f.hook("PreInvocation", { prompt: "new turn" });
+      }
+      await f.hook("Stop", { fullyIdle: true, terminationReason: signal });
+      await f.hook("PreInvocation", { prompt: "/compact" });
+      await f.hook("Stop", { fullyIdle: true, terminationReason: "UNKNOWN" });
+    }
+    await f.message(); await f.tick();
+    assert.equal(f.sends.length, 0, signal);
+    assert.equal((await f.raw()).compaction.wakeCheckpointStep, null, signal);
+  }
+});
+
+test("compact Sidecar polls both pending states promptly even without mail", async () => {
+  const { f, usage } = await compactForWake();
+  let ready = false;
+  const service = createAntigravityAppService(f.root, { ...f.deps, watch: false, readTranscriptUsage: async () => ready ? usage : null });
+  try {
+    for (const state of ["sent", "sending", "sent"]) {
+      const binding = await f.raw(); binding.compaction.state = state; await writeFile(f.file, JSON.stringify(binding));
+      const reads = f.reads();
+      const result = await service.tick();
+      assert.ok(result.waitMs <= 3000);
+      assert.ok(f.reads() > reads);
+      f.advance(result.waitMs);
+    }
+    ready = true; await service.tick();
+    assert.equal((await f.raw()).compaction.wakeCheckpointStep, 12);
+  } finally { await service.close(); }
+});
+
+test("blocked App wake stores only safe categories, then clears on successful delivery", async () => {
+  const f = await fixture(); await f.message();
+  f.execution.reason = "unrecognized native detail";
+  assert.equal((await f.tick()).state, "waiting_for_app");
+  const blocked = (await f.raw()).wakeBlocked;
+  assert.deepEqual(blocked, { code: "execution_not_ready", executionReason: "OTHER", recoveryState: "none",
+    compacted: false, hasWakeCheckpoint: false, at: new Date(f.deps.now()).toISOString() });
+  assert.equal((await f.raw()).lastWakeDiagnostic.gate, "execution_not_ready");
+  assert.equal((await f.raw()).lastWakeDiagnostic.executionReason, "NON_ENUM");
+  await f.hook("Stop", { fullyIdle: true, terminationReason: "USER_CANCELED" });
+  assert.equal((await f.tick()).state, "watching");
+  assert.equal((await f.raw()).wakeBlocked.code, "recovery_blocked");
+  const diagnostic = (await f.raw()).lastWakeDiagnostic;
+  assert.equal(diagnostic.gate, "recovery_blocked");
+  assert.equal(diagnostic.hookRawReason, "USER_CANCELED");
+  assert.equal(diagnostic.recoveryCode, "USER_CANCELED");
+  await f.hook("PreInvocation"); f.execution.reason = "NO_TOOL_CALL";
+  await assertWakesOnce(f);
+  assert.deepEqual((await f.raw()).lastWakeDiagnostic, diagnostic);
+});
+
+test("lastWakeDiagnostic retains only safe evidence of a compact veto across successful Hook delivery", async () => {
+  const { f } = await compactForWake();
+  assert.equal((await f.raw()).lastWakeDiagnostic.gate, "compact_turn");
+  await f.hook("Stop", { fullyIdle: true, terminationReason: "EXECUTOR_TERMINATION_REASON_SYSTEM_DONE" });
+  await f.message();
+  f.execution.reason = "EXECUTOR_TERMINATION_REASON_UNDOCUMENTED_END";
+  f.execution.failure = { recovery: "blocked", message: "private details" };
+  assert.equal((await f.tick()).state, "waiting_for_app");
+  const diagnostic = (await f.raw()).lastWakeDiagnostic;
+  assert.deepEqual(diagnostic, { gate: "execution_failed", runState: "RUN_STATE_IDLE", executionReason: "UNDOCUMENTED_END",
+    hasExecutionError: true, recoveryState: "watching", recoveryCode: "COMPACTED", hookRawReason: "SYSTEM_DONE",
+    compacted: true, wakeCheckpointStep: 12, lastCheckpointStep: 12, errorCode: null, at: new Date(f.deps.now()).toISOString() });
+  assert.equal((await preInvocation(f, { prompt: "new turn" })).state, "sent");
+  const saved = await f.raw();
+  assert.equal(saved.wakeBlocked, undefined);
+  assert.deepEqual(saved.lastWakeDiagnostic, diagnostic);
+  assert.equal(f.sends.length, 0);
+});
+
+test("wake gates preserve transport uncertainty and never store raw errors or invalid enums", async () => {
+  const f = await fixture(); await f.message();
+  await f.hook("Stop", { fullyIdle: true, terminationReason: "private stop detail" });
+  assert.equal((await f.raw()).nativeActivity.rawReason, "NON_ENUM");
+  f.native.runState = "RUN_STATE_RUNNING";
+  assert.equal((await f.tick()).state, "running");
+  const running = (await f.raw()).lastWakeDiagnostic;
+  assert.equal(running.gate, "not_idle");
+  assert.equal(running.runState, "RUN_STATE_RUNNING");
+  assert.equal(running.hookRawReason, "NON_ENUM");
+  await f.hook("PreInvocation");
+  f.native.runState = "RUN_STATE_IDLE";
+  const fail = async () => { throw Object.assign(Error("private exception"), { code: "private code" }); };
+  for (const method of ["readConversation", "readExecution"]) {
+    await assert.rejects(f.tick({ client: { ...f.client, [method]: fail } }), /private exception/);
+    const diagnostic = (await f.raw()).lastWakeDiagnostic;
+    assert.equal(diagnostic.gate, "read_error");
+    assert.equal(diagnostic.errorCode, "OTHER");
+    assert.doesNotMatch(JSON.stringify(diagnostic), /private/i);
+  }
+  f.execution.reason = "X".repeat(65);
+  await f.tick();
+  assert.equal((await f.raw()).lastWakeDiagnostic.executionReason, "NON_ENUM");
+  f.execution.reason = "MODEL_STOP";
+  assert.equal((await f.tick({ client: { ...f.client, send: fail } })).state, "uncertain");
+  const uncertain = (await f.raw()).lastWakeDiagnostic;
+  assert.equal(uncertain.gate, "send_error");
+  assert.equal(uncertain.errorCode, "OTHER");
+  assert.doesNotMatch(JSON.stringify(uncertain), /private/i);
+  assert.equal((await f.tick()).state, "uncertain");
+  assert.equal((await f.raw()).lastWakeDiagnostic.gate, "delivery_blocked");
+  assert.equal(f.sends.length, 0);
+});
+
+test("an unavailable automatic wake target is diagnosed without reserving mail", async () => {
+  const f = await fixture(); await f.message();
+  await withProjectLock(f.root, f.project, state => { state.agents.find(row => row.agentId === f.agentId).status = "unavailable"; });
+  await assert.rejects(f.tick(), { code: "antigravity_agent_unavailable" });
+  const saved = await f.raw();
+  assert.equal(saved.lastWakeDiagnostic.gate, "agent_unavailable");
+  assert.deepEqual(saved.deliveries, {});
+});
+
+test("compact Stop and idle execution use checkpoint evidence across sending, sent and settled timings", async () => {
+  for (const stage of ["sending", "sent", "settled"]) {
+    for (const reason of ["USER_CANCELED", "STOPPED", "SYSTEM_DONE"]) {
+      const { f, usage } = await compactForWake();
+      if (stage === "sending") {
+        const binding = await f.raw();
+        binding.compaction.state = "sending";
+        await writeFile(f.file, JSON.stringify(binding));
+      } else if (stage === "settled") await f.tick({ checkInbox: false });
+      if (stage !== "settled") usage.pendingInput = "compact";
+      await f.message();
+      await f.hook("Stop", { fullyIdle: true, terminationReason: `EXECUTOR_TERMINATION_REASON_${reason}`, executionNum: 42 });
+      const saved = await f.raw();
+      assert.deepEqual(saved.nativeActivity, { state: "idle", reason: "COMPACTED", rawReason: reason,
+        executionNum: 42, at: new Date(f.deps.now()).toISOString() });
+      assert.deepEqual(saved.recovery, { state: "watching", code: "COMPACTED" });
+      assert.equal(saved.compaction.wakeCheckpointStep, stage === "settled" ? 12 : undefined);
+      delete usage.pendingInput;
+      f.execution.reason = reason;
+      await assertWakesOnce(f);
+      assert.equal((await f.raw()).compaction.wakeCheckpointStep, 12);
+    }
+  }
+});
+
+test("only a non-empty execution error or its message vetoes a confirmed compact wake", async () => {
+  for (const executionError of [{}, "", { message: "  " }, { message: 42 }, "private failure", { message: "private failure" }]) {
+    const { f } = await compactForWake();
+    const client = antigravityAppClient({ ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:12345", ANTIGRAVITY_CSRF_TOKEN: "fixture-csrf" }, {
+      fetch: async (_, options) => ({ ok: true, json: async () => ({ executorMetadata:
+        JSON.parse(options.body).executorMetadataOffset ? [] : [{ terminationReason: "NEW_NATIVE_END", executionError }] }) }),
+    });
+    f.client.readExecution = client.readExecution;
+    await f.message();
+    if (executionError === "private failure" || executionError.message === "private failure") {
+      assert.equal((await f.tick()).state, "waiting_for_app");
+      const saved = await f.raw();
+      assert.equal(saved.compaction.wakeCheckpointStep, null);
+      assert.equal(saved.lastWakeDiagnostic.gate, "execution_failed");
+      assert.equal(saved.lastWakeDiagnostic.executionReason, "NEW_NATIVE_END");
+      assert.equal(saved.lastWakeDiagnostic.hasExecutionError, true);
+      assert.equal(saved.lastWakeDiagnostic.wakeCheckpointStep, 12);
+      assert.doesNotMatch(JSON.stringify(saved), /private failure/);
+      assert.equal(f.sends.length, 0);
+    } else await assertWakesOnce(f);
+  }
+});
+
+test("a cancelled new turn stays stopped when its prompt beats the first checkpoint poll", async () => {
+  for (const recent of [false, true]) {
+    for (const signal of ["prompt", "tool", "pending"]) {
+      const { f, usage } = await compactForWake({ recent });
+      usage.checkpointCommand = true;
+      if (signal === "tool") await f.hook("PreToolUse");
+      else if (signal === "prompt") await f.hook("PreInvocation", { prompt: "ordinary follow up" });
+      else {
+        usage.pendingInput = "other";
+        await f.hook("PreInvocation");
+        delete usage.pendingInput;
+      }
+      await f.hook("Stop", { fullyIdle: true, terminationReason: "USER_CANCELED" });
+      await f.message();
+      if (recent) await tickAntigravityAppRecentChat(f.root, f.identity, f.deps);
+      for (const reason of ["USER_CANCELED", "UNKNOWN", "NO_TOOL_CALL"]) {
+        f.execution.reason = reason;
+        assert.equal((await f.tick()).state, "watching");
+        const binding = await f.raw();
+        assert.deepEqual(binding.recovery, { state: "stopped", code: "USER_CANCELED" });
+        assert.equal(binding.compaction.wakeCheckpointStep, null);
+        assert.deepEqual(binding.deliveries, {});
+      }
+      assert.equal(f.sends.length, 0);
+      assert.equal((await readMessages(f.root, { project: f.project, toAgentId: f.agentId })).length, 1);
+    }
+  }
+});
+
+test("when both transcript and poll lag a fresh prompt protects a stop without reserving mail", async () => {
+  const { f, usage } = await compactForWake();
+  const checkpoint = { ...usage, checkpointCommand: true };
+  Object.assign(usage, { stepIndex: 10, lastCheckpointStep: null, compacted: false, pendingInput: "compact" });
+  await f.message();
+  await assertPreserved(f, { prompt: "ordinary follow up" });
+  await f.hook("Stop", { fullyIdle: true, terminationReason: "USER_CANCELED" });
+  Object.assign(usage, checkpoint);
+  delete usage.pendingInput;
+  f.execution.reason = "NO_TOOL_CALL";
+  assert.equal((await f.tick()).state, "watching");
+  const saved = await f.raw();
+  assert.deepEqual(saved.recovery, { state: "stopped", code: "USER_CANCELED" });
+  assert.equal(saved.compaction.wakeCheckpointStep, null);
+  assert.deepEqual(saved.deliveries, {});
+  assert.equal(f.sends.length, 0);
+});
+
+test("before the first checkpoint poll only a proven fresh invocation can receive mail", async () => {
+  const { f, usage } = await compactForWake();
+  const checkpoint = { ...usage, checkpointCommand: true };
+  await f.message();
+  Object.assign(usage, { stepIndex: 10, lastCheckpointStep: 9, compacted: false });
+  await assertPreserved(f, { prompt: "ordinary follow up" });
+  Object.assign(usage, checkpoint);
+  await assertPreserved(f);
+  await assertPreserved(f, { prompt: "/compact" });
+  assert.equal((await preInvocation(f, { prompt: "ordinary follow up" })).state, "sent");
+  assert.equal((await f.raw()).compaction.wakeCheckpointStep, null);
+  await f.tick();
+  assert.equal(f.sends.length, 0);
+});
+
+test("a real error or new turn cancellation retires the compact exception even on a late Stop", async () => {
+  for (const signal of ["error", "pending", "ambiguous", "flushed"]) {
+    const { f, usage } = await compactForWake();
+    if (signal !== "pending") await f.tick({ checkInbox: false });
+    if (signal === "pending") usage.pendingInput = "other";
+    if (signal === "ambiguous" || signal === "flushed") await f.hook("PreInvocation");
+    if (signal === "flushed") usage.checkpointCommand = true;
+    await f.hook("Stop", { fullyIdle: true, terminationReason: "USER_CANCELED",
+      ...(signal === "error" ? { error: "private error" } : {}) });
+    delete usage.pendingInput;
+    await f.message();
+    f.execution.reason = "SYSTEM_DONE";
+    if (signal === "flushed") await assertWakesOnce(f);
+    else {
+      assert.equal((await f.tick()).state, "watching");
+      assert.equal((await f.raw()).compaction.wakeCheckpointStep, null);
+      assert.equal(f.sends.length, 0, signal);
+    }
+  }
+});
+
+test("confirmed auto-compact restores UNKNOWN Stop before or after reconciliation and wakes on compact endings", async () => {
+  for (const reason of ["", "UNSPECIFIED", "COMPACT", "EXECUTOR_TERMINATION_REASON_CHECKPOINT", "UNKNOWN",
+    "COMPACTION", "EXECUTOR_TERMINATION_REASON_SLASH_COMMAND", "SYSTEM_COMMAND", "NO_PLANNER_CALL"]) {
+    const { f } = await compactForWake();
+    const stop = () => f.hook("Stop", { fullyIdle: true, terminationReason: reason === "UNKNOWN" ? "UNKNOWN" : "CHECKPOINT" });
+    if (!reason) await stop();
     f.execution.reason = reason;
     assert.equal((await f.tick({ checkInbox: false })).state, "watching");
     if (reason) await stop();
@@ -795,39 +1263,79 @@ test("already confirmed legacy compact wakes again without clearing a real recov
   delete saved.compaction.wakeCheckpointStep;
   f.execution.reason = "UNSPECIFIED";
   await f.message();
-  for (const code of ["recovery_limit_reached", "recovery_rule_disabled", "USER_CANCELED"]) {
-    saved.recovery = { state: "stopped", code };
+  for (const code of ["recovery_limit_reached", "recovery_rule_disabled", "ERROR", "MAX_TOKEN_BUDGET_EXCEEDED", "blocked"]) {
+    saved.recovery = { state: "stopped", code, ...(code === "blocked" ? { failure: { recovery: "blocked" } } : {}) };
     await writeFile(f.file, JSON.stringify(saved));
     await f.hook("Stop", { fullyIdle: true, terminationReason: "CHECKPOINT" });
     assert.equal((await f.tick()).state, "watching");
     assert.deepEqual((await f.raw()).recovery, saved.recovery);
   }
-  saved.recovery = { state: "stopped", code: "UNKNOWN" };
-  await writeFile(f.file, JSON.stringify(saved));
+  for (const code of ["UNKNOWN", "USER_CANCELED", "STOPPED", "SYSTEM_DONE"]) {
+    saved.recovery = { state: "stopped", code };
+    await writeFile(f.file, JSON.stringify(saved));
+    await f.tick({ checkInbox: false });
+    assert.deepEqual((await f.raw()).recovery, { state: "watching", code: "COMPACTED" });
+  }
   assert.equal((await f.tick()).state, "sent");
   assert.equal(f.sends.length, 1);
 });
 
-test("a checkpoint never overrides failed, cancelled, limited or changing native turns", async () => {
+test("a checkpoint never overrides a native error or exhausted token budget", async () => {
+  for (const terminationReason of ["ERROR", "MAX_TOKEN_BUDGET_EXCEEDED"]) {
+    const { f } = await compactForWake();
+    await f.message();
+    f.execution.reason = "EXECUTOR_TERMINATION_REASON_" + terminationReason;
+    assert.equal((await f.tick()).state, "waiting_for_app");
+    assert.equal((await f.raw()).wakeBlocked.executionReason, terminationReason);
+    // A hard failure retires the exception; a later ambiguous read cannot revive it.
+    assert.equal((await f.raw()).compaction.wakeCheckpointStep, null);
+    f.execution.reason = "UNKNOWN";
+    assert.equal((await f.tick()).state, "waiting_for_app");
+    await f.hook("Stop", { fullyIdle: true, terminationReason });
+    const before = (await f.raw()).recovery;
+    assert.equal(before.state, "stopped");
+    assert.equal((await f.tick()).state, "watching");
+    assert.deepEqual((await f.raw()).recovery, before);
+    assert.equal(f.sends.length, 0);
+  }
+});
+
+test("recovery blocking between tick and delivery preserves a valid checkpoint, but not after a new turn", async () => {
+  const { f } = await compactForWake();
+  await f.tick({ checkInbox: false });
+  const saved = await f.raw();
+  saved.recovery = { state: "stopped", code: "recovery_rule_disabled" };
+  await writeFile(f.file, JSON.stringify(saved));
+  await f.message();
+  f.execution.reason = "USER_CANCELED";
+  const result = await deliverAntigravityAppInbox(f.root, { ...f.identity, expectedRevision: saved.revision },
+    { ...f.deps, automatic: true });
+  assert.equal(result.state, "waiting_for_app");
+  const blocked = await f.raw();
+  assert.equal(blocked.compaction.wakeCheckpointStep, 12);
+  assert.equal(blocked.lastWakeDiagnostic.gate, "recovery_blocked");
+  assert.equal(blocked.lastWakeDiagnostic.executionReason, "USER_CANCELED");
+  assert.equal(blocked.lastWakeDiagnostic.recoveryCode, "RECOVERY_RULE_DISABLED");
+  assert.deepEqual(blocked.deliveries, {});
+  await f.hook("PreInvocation");
+  await f.hook("Stop", { fullyIdle: true, terminationReason: "STOPPED" });
+  const after = await f.raw();
+  assert.equal(after.compaction.wakeCheckpointStep, null);
+  assert.deepEqual(after.recovery, saved.recovery);
+  assert.deepEqual(after.lastWakeDiagnostic, blocked.lastWakeDiagnostic);
+  assert.equal(f.sends.length, 0);
+});
+
+test("a changing native update cancels even an otherwise eligible compact wake", async () => {
   const { f } = await compactForWake();
   await f.message();
-  for (const reason of ["ERROR", "EXECUTOR_TERMINATION_REASON_USER_CANCELED", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED", "UNKNOWN"]) {
-    f.execution.reason = reason;
-    assert.equal((await f.tick()).state, "waiting_for_app");
-  }
   f.execution.reason = "UNSPECIFIED";
   let reads = 0;
   const changing = { ...f.client, readConversation: async () => ({ ...f.native,
     updateTime: ++reads === 3 ? new Date(f.deps.now()).toISOString() : f.native.updateTime }) };
   assert.equal((await f.tick({ client: changing })).state, "waiting_for_app");
   assert.equal(reads, 3);
-  for (const terminationReason of ["ERROR", "USER_CANCELED", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"]) {
-    await f.hook("Stop", { fullyIdle: true, terminationReason });
-    const before = (await f.raw()).recovery;
-    assert.equal(before.state, "stopped");
-    assert.equal((await f.tick()).state, "watching");
-    assert.deepEqual((await f.raw()).recovery, before);
-  }
+  assert.equal((await f.raw()).lastWakeDiagnostic.gate, "update_time_changed");
   assert.equal(f.sends.length, 0);
 });
 

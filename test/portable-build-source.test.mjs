@@ -10,6 +10,13 @@ import { panelFontScript } from "../scripts/prepare-gemini-web-extension.mjs";
 import { buildPortable, includeGeminiExtension, isPortableSourceFile, writePackageZip } from "../scripts/build-portable.mjs";
 import { assetName, extractZip, fileHash, readJson, validatePortablePackage } from "../src/portable-package.mjs";
 
+const projectInspectionFiles = ["scripts/cli-link-project.mjs", "docs/PROJECT-INSPECTION.zh-CN.md",
+  "src/project-rename-preflight.mjs", "src/project-receipt-transform.mjs", "src/project-shared-transform.mjs",
+  "src/project-workflow-transform.mjs", "src/project-cli-diagnostics-transform.mjs", "src/channel-diagnostics-storage.mjs",
+  "src/conversation-operation-schema.mjs"];
+const projectInspectionTests = ["test/cli-link-project.test.mjs", "test/project-rename-preflight.test.mjs", "test/project-shared-transform.test.mjs",
+  "test/project-workflow-transform.test.mjs", "test/project-cli-diagnostics-transform.test.mjs", "test/session-catalog.test.mjs"];
+
 test("portable guides, runtime modules and notices travel together without release history or development files", async () => {
   const root = path.resolve(import.meta.dirname, "..");
   const { version } = await readJson(path.join(root, "package.json"));
@@ -19,13 +26,14 @@ test("portable guides, runtime modules and notices travel together without relea
     "web/manifest.webmanifest", "web/icon.svg", "web/icon.png",
     "src/hook-budget.mjs", "src/desktop-app-server.mjs", "docs/images/windows.png", "docs/images/review.png",
     "src/worker-mcp.json", "src/worker-result.schema.json", "scripts/create-shortcuts.ps1", "scripts/terminal-hook.mjs",
-    "scripts/antigravity-app-hook.mjs", "docs/CURRENT-RELEASE.zh-CN.md", `docs/release-${version}.zh-CN.md`]) {
+    "scripts/antigravity-app-hook.mjs", "docs/CURRENT-RELEASE.zh-CN.md", `docs/release-${version}.zh-CN.md`, ...projectInspectionFiles]) {
     assert.ok(included(name), name);
     assert.ok((await stat(path.join(root, name))).isFile(), name);
   }
   for (const name of ["docs/release-0.0.1.zh-CN.md", "docs/notes.md", "docs/backup/QUICKSTART.zh-CN.md", "scripts/check-syntax.mjs",
     "scripts/verify-windows-ci.mjs", "scripts/serve-ui-candidate.mjs", "src/local.json", "src/archive.tgz", "web/export.json", "web/other.webmanifest",
-    "src/.local/test.mjs", "config.json", ".env", "state/workflow-state.json", "docs/images/private.png"]) assert.equal(included(name), false, name);
+    "src/.local/test.mjs", "config.json", ".env", "state/workflow-state.json", "docs/images/private.png", ...projectInspectionTests])
+    assert.equal(included(name), false, name);
   for (const folder of ["src", "web", "licenses"]) {
     for (const file of await readdir(path.join(root, folder))) {
       if (folder === "licenses" || /\.(m?js|html|css)$/.test(file) && !file.startsWith("review-before-"))
@@ -190,7 +198,7 @@ test("Windows portable builds pin the reviewed snapshot in the ZIP and its publi
   } }));
   for (const name of ["src/portable-host.mjs", "scripts/start-portable.mjs", "scripts/apply-portable-update.mjs",
     "web/manifest.webmanifest", "portable/Start.cmd", "portable/Stop.cmd", "portable/launcher.mjs", "docs/QUICKSTART.zh-CN.md", "docs/release-1.0.0.zh-CN.md",
-    "docs/release-0.9.0.zh-CN.md", "docs/说明.md", "scripts/verify-windows-ci.mjs", "src/local.json"])
+    "docs/release-0.9.0.zh-CN.md", "docs/说明.md", "scripts/verify-windows-ci.mjs", "src/local.json", ...projectInspectionFiles, ...projectInspectionTests])
     await write("source/" + name, "测试文件: " + name);
   const prefix = "node-v22.22.1-win-x64";
   await write("runtime/" + prefix + "/node.exe", "inert runtime");
@@ -225,9 +233,10 @@ test("Windows portable builds pin the reviewed snapshot in the ZIP and its publi
     for (const [source, packaged] of [["portable/Start.cmd", path.join(unpacked, "Start.cmd")],
       ["web/manifest.webmanifest", path.join(directory, "app/web/manifest.webmanifest")],
       ["docs/QUICKSTART.zh-CN.md", path.join(directory, "app/docs/QUICKSTART.zh-CN.md")],
-      ["docs/release-1.0.0.zh-CN.md", path.join(directory, "app/docs/release-1.0.0.zh-CN.md")]])
+      ["docs/release-1.0.0.zh-CN.md", path.join(directory, "app/docs/release-1.0.0.zh-CN.md")],
+      ...projectInspectionFiles.map(name => [name, path.join(directory, "app", name)])])
       assert.equal(await readFile(packaged, "utf8"), git("show", selected + ":" + source));
-    for (const excluded of ["docs/release-0.9.0.zh-CN.md", "docs/说明.md", "scripts/verify-windows-ci.mjs", "src/local.json"])
+    for (const excluded of ["docs/release-0.9.0.zh-CN.md", "docs/说明.md", "scripts/verify-windows-ci.mjs", "src/local.json", ...projectInspectionTests])
       await assert.rejects(stat(path.join(directory, "app", excluded)), { code: "ENOENT" });
   }
   const outputDirectory = path.join(root, "rejected");

@@ -114,6 +114,11 @@ export const desktopDiagnosticAction = (id, input) => controlRequest(`/api/chann
 export const readChannelRoutes = () => request("/api/channel-routes");
 export const setChannelRoute = (input) => controlRequest("/api/channel-routes", input);
 export const readTerminalDiagnostics = (id, project) => request(scoped(`/api/terminals/${encodeURIComponent(id)}/diagnostics`, project));
+export const saveTerminalHandoff = ({ id, project, revision }, handoffSettings) =>
+  controlRequest(`/api/terminals/${encodeURIComponent(id)}`,
+    { project, expectedRevision: revision, requestId: crypto.randomUUID(), handoffSettings });
+export const checkTerminalHandoff = ({ id, project, runId, nativeSessionId }) =>
+  controlRequest(`/api/terminals/${encodeURIComponent(id)}/handoff-check`, { project, expectedRunId: runId ?? null, expectedSessionId: nativeSessionId ?? null });
 export const readAppDiagnostics = (conversationId, project) => request(`/api/antigravity-app/diagnostics?project=${encodeURIComponent(project)}&conversationId=${encodeURIComponent(conversationId)}`);
 export const manageGeminiExtension = (action, revision) => controlRequest("/api/portable/gemini", { action, revision }, AbortSignal.timeout(15000));
 export const readGeminiSessions = () => request("/api/gemini/sessions", { signal: AbortSignal.timeout(15000) });

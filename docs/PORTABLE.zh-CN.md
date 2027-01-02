@@ -5,7 +5,7 @@ Windows x64 便携包自带 Node。解压后用本机浏览器打开面板，无
 ## 第一次打开
 
 1. 公开测试版发布后，在 [CLI Link Releases](https://github.com/elserpal-M/cli-link/releases) 打开标有 **Pre-release** 的版本，从 **Assets** 手动下载 `cli-link-<版本>-windows-x64.zip` 及同批 `.zip.sha256`、`.zip.build.json`。跳过 GitHub 自动生成的 **Source code**。受邀试用时也可从维护者处取得同一构建的这三个文件。
-2. 在下载目录用 PowerShell 运行 `Get-FileHash -Algorithm SHA256 -LiteralPath '.\cli-link-0.3.110-windows-x64.zip'`，按实际下载的文件名替换示例。确认 `.zip.build.json` 的 `output` 是该 ZIP 的文件名，哈希值应与 `.zip.sha256` 首列和 `.zip.build.json` 的 `sha256` 一致。校验后完整解压到一个长期保留、当前用户有写入权限的文件夹。试用新版时请用独立目录，保留原安装。
+2. 在下载目录用 PowerShell 运行 `Get-FileHash -Algorithm SHA256 -LiteralPath '.\cli-link-0.3.111-windows-x64.zip'`，按实际下载的文件名替换示例。确认 `.zip.build.json` 的 `output` 是该 ZIP 的文件名，哈希值应与 `.zip.sha256` 首列和 `.zip.build.json` 的 `sha256` 一致。校验后完整解压到一个长期保留、当前用户有写入权限的文件夹。试用新版时请用独立目录，保留原安装。
 3. 双击解压目录里的 `Start.cmd`。首次启动需要校验文件，请等浏览器打开面板。若浏览器没有自动打开，在该目录的 PowerShell 运行 `./Start.cmd`，打开终端显示的实际地址。首选端口是 `4318`，被占用时会改用备用端口。再次打开同一目录的 `Start.cmd` 会复用这份面板。
 
    如果系统 WMI 不可用，无法后台启动，可在解压目录的 PowerShell 运行 `.\Start.cmd --foreground`。看到本机地址后手动用浏览器打开，使用时保留该终端。要停止面板，在该终端按 `Ctrl+C`。
@@ -98,4 +98,4 @@ Desktop 已有的 MCP 配置不会因面板更新而自动换成新路径。包�
 - 面板显示的版本、`releaseId`、渠道连接、窗口创建、任务领取和结果回传；
 - 更新包校验失败、运行中任务和服务未就绪时的明确提示。
 
-历史构建的局部检查不能替代当前构建的公开下载、首次双击和真实客户端验收。功能范围与已知限制以[当前版本说明](CURRENT-RELEASE.zh-CN.md)、[快速上手](QUICKSTART.zh-CN.md)和[0.3.110 发行说明](release-0.3.110.zh-CN.md)为准。
+历史构建的局部检查不能替代当前构建的公开下载、首次双击和真实客户端验收。功能范围与已知限制以[当前版本说明](CURRENT-RELEASE.zh-CN.md)、[快速上手](QUICKSTART.zh-CN.md)和[0.3.111 发行说明](release-0.3.111.zh-CN.md)为准。

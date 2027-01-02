@@ -34,6 +34,7 @@ export async function callNativeTool(tool, args, { env = process.env, schema = f
   }
   const binding = config?.env;
   if (!config?.command || !binding?.KELIVO_BRIDGE_TERMINAL_ID || !binding?.KELIVO_BRIDGE_RUN_ID
+    || binding.KELIVO_BRIDGE_CHILD_ID !== env.KELIVO_BRIDGE_CHILD_ID
     || binding.KELIVO_BRIDGE_RUN_ID !== (codexWindow ? env.KELIVO_BRIDGE_RUN_ID : env.CLI_LINK_NATIVE_RUN_ID)) throw new Error("native_tool_stale_run");
   if (args.project !== undefined && args.project !== binding.KELIVO_BRIDGE_PROJECT) throw new Error("native_tool_wrong_project");
   const client = new Client({ name: "cli-link-native-tool", version: "1" });

@@ -1579,3 +1579,35 @@ test("one panel request ID cannot create both a single task and a review workflo
     assert.equal(state.messages.filter((message) => message.event === "task_ready").length, 1);
   });
 });
+
+test("auto-handoff HTTP mutations require local authorization, validate and save only safe settings", async t => {
+  const { createTerminal, configureTerminal } = await import("../src/terminals.mjs");
+  const deps = { listChannels: async () => [{ id: "test", agentType: "codex", name: "Test", protocol: "responses" }],
+    registerAgent: async () => {}, isAlive: () => false };
+  const terminalService = { create: (root, value) => createTerminal(root, value, { ...deps, installationRoot: root }),
+    configure: (root, value) => configureTerminal(root, value, deps) };
+  const { root, project, url } = await panelFixture(t, { terminalService });
+  const readOnly = await panelFixture(t, { terminalService, readOnly: true });
+  const { controlToken } = await (await fetch(url + "/api/session")).json();
+  const create = { agentType: "codex", channelId: "test", cwd: root, requestId: "create", recover: false, autoReceive: false,
+    deferOpen: true, handoffSettings: { enabled: true, maxTurns: null } };
+  const made = await postInstruction(url, controlToken, create, { route: "/api/terminals" });
+  assert.equal(made.status, 202);
+  const { terminal } = await made.json();
+  assert.deepEqual(terminal.handoffSettings, { enabled: true, maxTurns: null, onLimitError: true });
+  assert.equal(terminal.handoffOwner, "cli-link");
+  const route = "/api/terminals/" + terminal.id;
+  const input = { project, expectedRevision: terminal.revision, requestId: "save", handoffSettings: { enabled: true, maxTurns: 111, onLimitError: false } };
+  assert.equal((await postInstruction(readOnly.url, controlToken, input, { route })).status, 403);
+  assert.equal((await postInstruction(url, null, input, { route })).status, 403);
+  for (const handoffSettings of [false, { enabled: true, maxTurns: -1 }, { enabled: true, extra: 1 }]) {
+    const invalid = await postInstruction(url, controlToken, { ...input, handoffSettings }, { route });
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).errorCode, "invalid_request");
+  }
+  const saved = await postInstruction(url, controlToken, input, { route });
+  assert.equal(saved.status, 202);
+  assert.deepEqual((await saved.json()).terminal.handoffSettings, input.handoffSettings);
+  assert.equal((await postInstruction(url, controlToken, input, { route: route + "/configure" })).status, 200);
+  assert.equal((await postInstruction(url, controlToken, { ...input, requestId: "stale" }, { route })).status, 409);
+});

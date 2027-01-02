@@ -42,6 +42,7 @@ export function readNativeIdentity(env, root) {
   const identity = {
     project: env.KELIVO_BRIDGE_PROJECT, agentId: env.KELIVO_BRIDGE_AGENT_ID,
     terminalId: env.KELIVO_BRIDGE_TERMINAL_ID, runId: env.KELIVO_BRIDGE_RUN_ID,
+    ...(env.KELIVO_BRIDGE_CHILD_ID !== undefined && { childId: env.KELIVO_BRIDGE_CHILD_ID }),
   };
   const launchRoot = env.KELIVO_BRIDGE_ROOT;
   if (!valid(identity.project, PROJECT) || !valid(identity.agentId, ID) || !valid(identity.terminalId, UUID)
@@ -57,8 +58,8 @@ export function readChannelIdentity(env, root) {
   return env.KELIVO_BRIDGE_AUTO_RECEIVE === "1" ? readNativeIdentity(env, root) : null;
 }
 
-// A superseded relaunch, a stopped window or a revoked opt-in all fail this check, which is
-// the only gate that lets this process speak on the channel.
+// Manual mailbox reads apply to all managed CLIs. Channel notifications
+// additionally require an opted-in, supported client in verifyOwnedRun.
 export async function verifyNativeRun(root, identity) {
   let record;
   try {
@@ -69,8 +70,8 @@ export async function verifyNativeRun(root, identity) {
     throw error;
   }
   const owned = record?.schemaVersion === 1 && record.id === identity.terminalId && record.project === identity.project
-    && record.agentId === identity.agentId && record.runId === identity.runId
-    && ["claude", "codex"].includes(record.agentType) && ["starting", "running"].includes(record.status);
+    && record.agentId === identity.agentId && record.runId === identity.runId && record.mcpChildId === identity.childId
+    && ["claude", "codex", "antigravity"].includes(record.agentType) && ["starting", "running"].includes(record.status);
   return owned ? record : null;
 }
 

@@ -1,6 +1,6 @@
 # CLI Link technical reference
 
-[简体中文](../README.md) | [English overview](../README.en.md) · [Windows x64 release notes (Chinese)](release-0.3.110.zh-CN.md)
+[简体中文](../README.md) | [English overview](../README.en.md) · [Windows x64 release notes (Chinese)](release-0.3.111.zh-CN.md)
 
 This guide covers the Windows panel, native clients, the optional coordinator and the MCP contract. Run source commands from the repository root. For the portable build, start with the [three-step guide](../README.en.md#quick-start).
 
@@ -49,7 +49,7 @@ For trusted projects only, enable automatic tool execution, insertion and sendin
 
 ## Source setup and updates
 
-For Windows x64, download `cli-link-0.3.110-windows-x64.zip` and its matching `.zip.sha256` and `.zip.build.json` from the same pre-release. Verify the checksum against both records, extract the complete package to a writable directory and double-click `Start.cmd`. Node.js is bundled; no global Node or npm installation is needed to open the panel. `Stop.cmd` stops that installation's panel. Git, Windows Terminal, a supported channel source and model CLIs are installed separately as needed; CC Switch is not required just to open the panel. See the [portable guide](PORTABLE.zh-CN.md).
+For Windows x64, use `cli-link-<version>-windows-x64.zip` with its matching `.zip.sha256` and `.zip.build.json`. Verify the checksum against both records, extract the complete package to a writable directory and double-click `Start.cmd`. Node.js is bundled. `Stop.cmd` stops that installation’s panel. Install Git, Windows Terminal, a supported channel source and model CLIs as needed. You can open the panel without CC Switch. See the [portable guide](PORTABLE.zh-CN.md).
 
 Run `./Start.cmd --create-shortcuts` once from PowerShell in that directory to add **CLI Link** to your desktop and Start menu. Both entries keep using the installation-root launcher after upgrades or rollback. Existing shortcuts to another installation are left in place.
 

@@ -2,7 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
-import { listRecoveryCatalog, codexRecoveryRows, createDesktopLifecycleReader, recoveryCatalogError as fail } from "./recovery-catalog.mjs";
+import { listRecoveryCatalog, codexRecoveryRows, createDesktopLifecycleReader, addBlockedDesktopGoals, recoveryCatalogError as fail } from "./recovery-catalog.mjs";
 import { listDesktopWake, readDesktopWake, configureDesktopWake, configureDesktopRecovery, resolveDesktopGoalContext, reconcileDesktopLifecycle, readDesktopLifecycleForDisplay, desktopRecoveryHome } from "./desktop-wake.mjs";
 import { inspectDesktopThread } from "./desktop-context.mjs";
 import { connectCodexApp, discoverCodexAppContext, discoverCodexAppPipes } from "./codex-app-client.mjs";
@@ -136,8 +136,8 @@ export async function listRecoverySessions(root, { project, query = "", client =
   let desktopChannel;
   const desktopChannels = new Map();
   const bindingKey = binding => `${binding.project}:${binding.agentId}`;
-  const desktopHomes = new Map(reconciled.filter(item => Object.hasOwn(item, "desktopHome"))
-    .map(item => [bindingKey(item.binding), item.desktopHome]));
+  const desktopBindingsByOwner = new Map(reconciled.map(item => [bindingKey(item.binding), item]));
+  const goalTargets = [];
   for (const row of entries.values()) {
     if (row.client !== "codex-desktop") {
       const terminal = terminalOwner(terminals, row.id), copies = terminals.filter(item => terminalSessionKey(item) === row.id);
@@ -162,14 +162,15 @@ export async function listRecoverySessions(root, { project, query = "", client =
       continue;
     }
     const binding = boundThreads.has(row.sessionId) ? await bindingFor(root, existing, row.sessionId, project) : null;
+    const owner = binding && desktopBindingsByOwner.get(bindingKey(binding));
     let channel;
     if (binding) {
-      const home = desktopHomes.has(bindingKey(binding)) ? desktopHomes.get(bindingKey(binding)) : await desktopRecoveryHome(root, binding);
+      const home = Object.hasOwn(owner, "desktopHome") ? owner.desktopHome : await desktopRecoveryHome(root, binding);
       if (!desktopChannels.has(home)) desktopChannels.set(home, await readChannel({ desktopHome: home }));
       channel = desktopChannels.get(home);
     } else channel = await (desktopChannel ??= readChannel({ desktopHome: deps.desktopHome }));
     const resolved = effectiveRecoverySettings(binding?.recovery ?? { settingsSource: "default" }, policy, channel, binding?.recovery.policyMemory);
-    sessions.push({ ...row, enabled: binding?.recovery.enabled === true, revision: binding?.revision ?? null,
+    const session = { ...row, enabled: binding?.recovery.enabled === true, revision: binding?.revision ?? null,
       intervalSeconds: binding?.recovery.intervalSeconds ?? 1, maxMinutes: binding?.recovery.maxMinutes ?? 0,
       resumeGoal: binding ? binding.recovery.resumeGoal === true : true,
       settingsSource: resolved.settingsSource, baseSettings: resolved.base, effectiveSettings: resolved.effective,
@@ -177,8 +178,12 @@ export async function listRecoverySessions(root, { project, query = "", client =
       retryableErrors: binding?.recovery.retryableErrors ?? [],
       checkedAt: binding?.recovery.checkedAt ?? null,
       state: binding?.recovery.state ?? "disabled", canEnable: !row.archived && !row.historyMissing,
-      canDisable: !row.archived || Boolean(binding), reason: row.archived ? "archived" : row.historyMissing ? "history_unavailable" : binding?.recovery.code ?? null });
+      canDisable: !row.archived || Boolean(binding), reason: row.archived ? "archived" : row.historyMissing ? "history_unavailable" : binding?.recovery.code ?? null };
+    sessions.push(session);
+    if (session.enabled && owner.lifecycle.state === "present" && !row.historyMissing && !row.archived)
+      goalTargets.push({ desktopHome: owner.desktopHome, session, failure: binding.recovery.lastFailure?.observation });
   }
+  addBlockedDesktopGoals(goalTargets);
   return { ...catalog, sessions };
 }
 
